@@ -485,6 +485,62 @@ void executeProgram(const char* resolveBinPath, int64_t mainOffset, Timeline& ti
                 }
             }
         }
+        else if (keyword == "add" || keyword == "sub" || keyword == "mul" || keyword == "div") {
+            if (!callStack.isEmpty() && tokenCount >= 3) {
+                Frame& currentFrame = callStack.peek();
+                string destVar = tokens[1].text;
+
+                // Helper lambda to resolve a variable name or literal integer value
+                auto getVal = [&](const string& nameOrVal) -> int32_t {
+                    try {
+                        size_t idx = 0;
+                        int32_t val = stoi(nameOrVal, &idx);
+                        if (idx == nameOrVal.size()) return val;
+                    } catch (...) {}
+
+                    for (int32_t i = 0; i < currentFrame.localCount; i++) {
+                        if (currentFrame.locals[i].name == nameOrVal) {
+                            return currentFrame.locals[i].value;
+                        }
+                    }
+                    for (int32_t i = 0; i < currentFrame.argc; i++) {
+                        if (currentFrame.argv[i].name == nameOrVal) {
+                            return currentFrame.argv[i].value;
+                        }
+                    }
+                    return 0;
+                };
+
+                int32_t val1 = getVal(tokens[1].text);
+                int32_t val2 = getVal(tokens[2].text);
+                int32_t result = 0;
+
+                if (keyword == "add") {
+                    result = val1 + val2;
+                } else if (keyword == "sub") {
+                    result = val1 - val2;
+                } else if (keyword == "mul") {
+                    result = val1 * val2;
+                } else if (keyword == "div") {
+                    result = (val2 != 0) ? (val1 / val2) : 0;
+                }
+
+                // Update the destination variable (first parameter)
+                bool found = false;
+                for (int32_t i = 0; i < currentFrame.localCount; i++) {
+                    if (currentFrame.locals[i].name == destVar) {
+                        currentFrame.locals[i].value = result;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found && currentFrame.localCount < MAX_VARS_PER_FRAME) {
+                    currentFrame.locals[currentFrame.localCount].name = destVar;
+                    currentFrame.locals[currentFrame.localCount].value = result;
+                    currentFrame.localCount++;
+                }
+            }
+        }
 
         timeline.record(buildSnapshot(callStack));
     }
