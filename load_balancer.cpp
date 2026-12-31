@@ -144,28 +144,98 @@ sig_atomic_t flag = 1;
 
 
 // ---- Basic socket helpers ----
-bool sendAll(int sock, const char *buf, size_t n) 
+bool sendAll(int sock, const char *buf, size_t n)
 {
-    // Reply format: [status: 1 byte][sending_material][checksum: 4 bytes].
-    // send() may send fewer bytes than asked for, so keep calling it until all n bytes are sent.
-    
+    size_t sent = 0;
+    while (sent < n)
+    {
+        ssize_t rc = send(sock, buf + sent, n - sent, MSG_NOSIGNAL);
+        if (rc <= 0)
+        {
+            return false;
+        }
+        sent = sent + (size_t)rc;
+    }
+    return true;
 }
+
 bool sendError(int sock, const string &message)
 {
-    // Reply format: [status: 1 byte][payload until close][checksum: 4 bytes].
-    // For an error: send one byte with value 1, then the message text. 
+    uint8_t status = 1;
+    uint32_t sum = 0;
+    sum = addChecksum(sum, (const char *)&status, 1);
+    sum = addChecksum(sum, message.data(), message.size());
+
+    uint8_t trailer[4];
+    trailer[0] = (uint8_t)(sum & 0xFFU);
+    trailer[1] = (uint8_t)((sum >> 8) & 0xFFU);
+    trailer[2] = (uint8_t)((sum >> 16) & 0xFFU);
+    trailer[3] = (uint8_t)((sum >> 24) & 0xFFU);
+
+    if (!sendAll(sock, (const char *)&status, 1))
+    {
+        return false;
+    }
+    if (!sendAll(sock, message.data(), message.size()))
+    {
+        return false;
+    }
+    return sendAll(sock, (const char *)trailer, 4);
 }
+
 int createListenSocket(int port)
-{ 
-    // Create a TCP socket with SOCK_CLOEXEC(flag).
-    // set SO_REUSEADDR so we can restart the load balancer right away.
-    // bind() to the port on any address, then listen(LISTEN_BACKLOG).
-    // If bind or listen fails, print the error and exit, because without this socket we cannot work.
+{
+    int sock = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (sock < 0)
+    {
+        perror("socket");
+        exit(1);
+    }
+
+    int opt = 1;
+    setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_port = htons((uint16_t)port);
+
+    if (bind(sock, (sockaddr *)&addr, sizeof(addr)) < 0)
+    {
+        perror("bind");
+        exit(1);
+    }
+    if (listen(sock, LISTEN_BACKLOG) < 0)
+    {
+        perror("listen");
+        exit(1);
+    }
+
+    return sock;
 }
+
 int connectToServer(const char *host, int port)
 {
-    // Create a TCP socket (SOCK_CLOEXEC) and connect it to host:port.
-    // Return the socket, or -1 if the connection fails 
+    int sock = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (sock < 0)
+    {
+        return -1;
+    }
+
+    sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    inet_pton(AF_INET, host, &addr.sin_addr);
+
+    if (connect(sock, (sockaddr *)&addr, sizeof(addr)) < 0)
+    {
+        close(sock);
+        return -1;
+    }
+
+    return sock;
 }
 
 // =============================================================================================
