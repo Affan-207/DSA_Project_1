@@ -283,16 +283,51 @@ int connectToServerWithWakeup()
 
 void relayOneClient(ClientInfo &c)
 {
-    // 1. serverSock = connectToServerWithWakeup().
-    //    If it is -1: sendError "backend server failed to start", close clientSock, return.
-    // 3. Client -> server: repeat recv() from clientSock into a buffer of IO_BUFFER_SIZE and sendAll() it to serverSock.
-    //    Stop when recv() returns 0 (the client finished sending) or fails.
-    // 4. Call shutdown(serverSock, SHUT_WR), so the server knows the string is complete.
-    // 5. Server -> client: repeat recv() from serverSock and sendAll() to clientSock.
-    //    Stop when recv() returns 0 (the server sent its whole reply and closed) or fails.
-    // 6. Close both sockets.
-}
+    int serverSock = connectToServerWithWakeup();
+    if (serverSock < 0)
+    {
+        sendError(c.sock, "backend server failed to start");
+        close(c.sock);
+        return;
+    }
 
+    char buf[IO_BUFFER_SIZE];
+
+    // 1. Client -> server: stream until client closes its write side or errors
+    while (true)
+    {
+        ssize_t n = recv(c.sock, buf, sizeof(buf), 0);
+        if (n <= 0)
+        {
+            break;
+        }
+        if (!sendAll(serverSock, buf, (size_t)n))
+        {
+            break;
+        }
+    }
+
+    // 2. Tell server the upload is complete
+    shutdown(serverSock, SHUT_WR);
+
+    // 3. Server -> client: stream reply until server closes or errors
+    while (true)
+    {
+        ssize_t n = recv(serverSock, buf, sizeof(buf), 0);
+        if (n <= 0)
+        {
+            break;
+        }
+        if (!sendAll(c.sock, buf, (size_t)n))
+        {
+            break;
+        }
+    }
+
+    // 4. Single owner closes both sockets
+    close(serverSock);
+    close(c.sock);
+}
 
 // =============================================================================================
 // PART 3: THE TWO THREADS
