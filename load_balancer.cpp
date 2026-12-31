@@ -26,29 +26,15 @@
 
 #include <iostream>
 #include <string>
-#include <vector>
+#include <cstdlib>
 #include <thread>
 #include <mutex>
-#include <cstring>
-#include <csignal>//
-
-#ifdef _WIN32
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#pragma comment(lib, "ws2_32.lib")
-#include <windows.h>
-typedef SSIZE_T ssize_t;
-#ifndef SHUT_WR
-#define SHUT_WR SD_SEND
-#endif
-#else
 #include <unistd.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
-#include <netdb.h>
-#endif
-
+#include "helper.h"
 using namespace std;
 
 
@@ -64,60 +50,68 @@ string serverHost = "127.0.0.0";
 int serverPort = 5001;
 
 
-// ---- Queue: here it holds client sockets (or ClientInfo). ----
+// ---- Queue: here it holds client sockets (int). ----
+// Implement it yourself, do not use std::queue.
+template <typename T>
 template <typename T>
 class Queue
 {
     struct Node
     {
         T data;
-        Node* next;
+        Node *next;
     };
-    Node* front, * rear;
+    Node *front;
+    Node *rear;
     int count;
 
 public:
+    // Start with an empty FIFO queue
     Queue()
     {
-        front = nullptr;
-        rear = nullptr;
+        front = NULL;
+        rear = NULL;
         count = 0;
     }
 
+    // Free all remaining nodes so sockets/structs aren't leaked on exit
     ~Queue()
     {
-        while (!isEmpty()) {
-            Node* temp = front;
-            front = front->next;
-            delete temp;
+        while (!isEmpty())
+        {
+            dequeue();
         }
-        rear = nullptr;
-        count = 0;
     }
 
-    void enqueue(const T& val)
+    // Append to rear (O(1))
+    void enqueue(const T &val)
     {
-        Node* newNode = new Node{ val, nullptr };
-        if (rear == nullptr) {
-            front = rear = newNode;
+        Node *node = new Node;
+        node->data = val;
+        node->next = NULL;
+
+        if (rear == NULL)
+        {
+            front = node;
+            rear = node;
         }
-        else {
-            rear->next = newNode;
-            rear = newNode;
+        else
+        {
+            rear->next = node;
+            rear = node;
         }
         count++;
     }
 
+    // Pop from front (O(1)); caller must check isEmpty() first
     T dequeue()
     {
-        if (isEmpty()) {
-            return T();
-        }
-        Node* temp = front;
+        Node *temp = front;
         T val = temp->data;
         front = front->next;
-        if (front == nullptr) {
-            rear = nullptr;
+        if (front == NULL)
+        {
+            rear = NULL;
         }
         delete temp;
         count--;
@@ -126,7 +120,7 @@ public:
 
     bool isEmpty()
     {
-        return front == nullptr;
+        return count == 0;
     }
 
     int size()
@@ -134,7 +128,6 @@ public:
         return count;
     }
 };
-
 
 struct ClientInfo
 {
@@ -151,218 +144,66 @@ sig_atomic_t flag = 1;
 
 
 // ---- Basic socket helpers ----
-bool sendAll(int sock, const char* buf, size_t n)
+bool sendAll(int sock, const char *buf, size_t n) 
 {
+    // Reply format: [status: 1 byte][sending_material][checksum: 4 bytes].
     // send() may send fewer bytes than asked for, so keep calling it until all n bytes are sent.
-    size_t totalSent = 0;
-    while (totalSent < n) {
-        int flags = 0;
-        #ifdef MSG_NOSIGNAL
-                flags |= MSG_NOSIGNAL;
-        #endif
-        ssize_t bytesSent = send(sock, buf + totalSent, n - totalSent, flags);
-        if (bytesSent <= 0) {
-            return false;
-        }
-        totalSent += bytesSent;
-    }
-    return true;
+    
 }
-
-bool sendError(int sock, const string& message)
+bool sendError(int sock, const string &message)
 {
     // Reply format: [status: 1 byte][payload until close][checksum: 4 bytes].
-    // For an error: send one byte with value 1, then the message text.
-    uint8_t status = 0x01;
-    if (!sendAll(sock, reinterpret_cast<char*>(&status), 1)) {
-        return false;
-    }
-    if (!message.empty()) {
-        if (!sendAll(sock, message.data(), message.size())) {
-            return false;
-        }
-    }
-    // Calculate/send a dummy 4-byte checksum trailer for the error packet to match protocol specs
-    uint32_t checksum = 0;
-    for (size_t i = 0; i < message.size(); ++i) {
-        checksum = (checksum * 33) + static_cast<unsigned char>(message[i]);
-    }
-    sendAll(sock, reinterpret_cast<const char*>(&checksum), sizeof(checksum));
-
-        #ifdef _WIN32
-            shutdown(sock, SD_SEND);
-        #else
-            shutdown(sock, SHUT_WR);
-        #endif
-    return true;
+    // For an error: send one byte with value 1, then the message text. 
 }
-
 int createListenSocket(int port)
+{ 
+    // Create a TCP socket with SOCK_CLOEXEC(flag).
+    // set SO_REUSEADDR so we can restart the load balancer right away.
+    // bind() to the port on any address, then listen(LISTEN_BACKLOG).
+    // If bind or listen fails, print the error and exit, because without this socket we cannot work.
+}
+int connectToServer(const char *host, int port)
 {
-    int sock = socket(AF_INET, SOCK_STREAM, 0);
-    if (sock < 0) {
-        cerr << "[Error] Failed to create listen socket." << endl;
-        exit(1);
-    }
-
-    // Set SO_REUSEADDR so we can restart the load balancer right away
-    int opt = 1;
-    setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<char*>(&opt), sizeof(opt));
-
-    sockaddr_in address;
-    memset(&address, 0, sizeof(address));
-    address.sin_family = AF_INET;
-    address.sin_addr.s_addr = INADDR_ANY;
-    address.sin_port = htons(port);
-
-    if (bind(sock, (struct sockaddr*)&address, sizeof(address)) < 0) {
-        cerr << "[Error] Bind failed on port " << port << endl;
-        #ifdef _WIN32
-                closesocket(sock);
-        #else
-                close(sock);
-        #endif
-        exit(1);
-    }
-
-    if (listen(sock, LISTEN_BACKLOG) < 0) {
-        cerr << "[Error] Listen failed on port " << port << endl;
-        #ifdef _WIN32
-                closesocket(sock);
-        #else
-                close(sock);
-        #endif
-        exit(1);
-    }
-
-    return sock;
+    // Create a TCP socket (SOCK_CLOEXEC) and connect it to host:port.
+    // Return the socket, or -1 if the connection fails 
 }
 
-int connectToServer(const char* host, int port)
-{
-    int sock = socket(AF_INET, SOCK_STREAM, 0);
-    if (sock < 0) return -1;
-
-    sockaddr_in servAddr;
-    memset(&servAddr, 0, sizeof(servAddr));
-    servAddr.sin_family = AF_INET;
-    servAddr.sin_port = htons(port);
-
-    if (inet_pton(AF_INET, host, &servAddr.sin_addr) <= 0) {
-        #ifdef _WIN32
-                closesocket(sock);
-        #else
-                close(sock);
-        #endif
-        return -1;
-    }
-
-    if (connect(sock, (struct sockaddr*)&servAddr, sizeof(servAddr)) < 0) {
-        #ifdef _WIN32
-                closesocket(sock);
-        #else
-                close(sock);
-        #endif
-        return -1;
-    }
-
-    return sock;
-}
 // =============================================================================================
 // PART 1: WAKING UP THE SERVER IF IT IS DOWN
 // =============================================================================================
 
+
 bool startServer(int port)
 {
     // Build the command text: SERVER_PATH + " " + port as text + "&"
-    string cmd = string(SERVER_PATH) + " " + to_string(port) + " &";
-    int result = system(cmd.c_str());
-    return (result == 0);
+    //   Example: "./server 5001 &"
+    // Call system() with it.
+    // Return true if system() returned 0, otherwise false.
 }
-
 int connectToServerWithWakeup()
 {
     // 1. Try connectToServer(). If it works, return that socket. The server is alive.
-    int sock = connectToServer(serverHost.c_str(), serverPort);
-    if (sock >= 0) {
-        return sock;
-    }
-
     // 2. Otherwise call startServer(). If it fails, return -1.
-    if (!startServer(serverPort)) {
-        return -1;
-    }
-
-    // 3. Try connectToServer() up to STARTUP_MAX_ATTEMPTS times with polling interval
-    for (int attempt = 0; attempt < STARTUP_MAX_ATTEMPTS; ++attempt) {
-        this_thread::sleep_for(chrono::milliseconds(STARTUP_POLL_INTERVAL_MS));
-        sock = connectToServer(serverHost.c_str(), serverPort);
-        if (sock >= 0) {
-            return sock;
-        }
-    }
-
-    // 4. Return -1 if the server never came up.
-    return -1;
+    // 3. Try connectToServer() up to STARTUP_MAX_ATTEMPTS times 
+    // 4. Return the first working socket, or -1 if the server never came up.
 }
+
 
 // =============================================================================================
 // PART 2: PASSING THE STRING AND THE REPLY (one client, called by the main thread only)
 // =============================================================================================
 
-void relayOneClient(ClientInfo& c)
+
+void relayOneClient(ClientInfo &c)
 {
-    // 1. Connect to server with wakeup check
-    int serverSock = connectToServerWithWakeup();
-    if (serverSock < 0) {
-        sendError(c.sock, "backend server failed to start");
-        #ifdef _WIN32
-                closesocket(c.sock);
-        #else
-                close(c.sock);
-        #endif
-        return;
-    }
-
-    char buffer[IO_BUFFER_SIZE];
-
-    // 3. Client -> Server: stream data from client socket to server socket
-    while (true) {
-        ssize_t bytesRead = recv(c.sock, buffer, sizeof(buffer), 0);
-        if (bytesRead <= 0) {
-            break;
-        }
-        if (!sendAll(serverSock, buffer, bytesRead)) {
-            break;
-        }
-    }
-
-    // 4. Signal write completion to the server
-    #ifdef _WIN32
-        shutdown(serverSock, SD_SEND);
-    #else
-        shutdown(serverSock, SHUT_WR);
-    #endif
-
-    // 5. Server -> Client: stream reply back from server to client socket
-    while (true) {
-        ssize_t bytesRead = recv(serverSock, buffer, sizeof(buffer), 0);
-        if (bytesRead <= 0) {
-            break;
-        }
-        if (!sendAll(c.sock, buffer, bytesRead)) {
-            break;
-        }
-    }
-
-    // 6. Close both sockets cleanly
-    #ifdef _WIN32
-        closesocket(c.sock);
-        closesocket(serverSock);
-    #else
-        close(c.sock);
-        close(serverSock);
-    #endif
+    // 1. serverSock = connectToServerWithWakeup().
+    //    If it is -1: sendError "backend server failed to start", close clientSock, return.
+    // 3. Client -> server: repeat recv() from clientSock into a buffer of IO_BUFFER_SIZE and sendAll() it to serverSock.
+    //    Stop when recv() returns 0 (the client finished sending) or fails.
+    // 4. Call shutdown(serverSock, SHUT_WR), so the server knows the string is complete.
+    // 5. Server -> client: repeat recv() from serverSock and sendAll() to clientSock.
+    //    Stop when recv() returns 0 (the server sent its whole reply and closed) or fails.
+    // 6. Close both sockets.
 }
 
 
@@ -370,118 +211,36 @@ void relayOneClient(ClientInfo& c)
 // PART 3: THE TWO THREADS
 // =============================================================================================
 
-
-// =============================================================================================
-// PART 3: THE TWO THREADS
-// =============================================================================================
 
 void acceptLoop(int listenSock)
 {
-    while (flag) {
-        sockaddr_in clientAddr;
-        socklen_t clientAddrLen = sizeof(clientAddr);
-        int clientSock = accept(listenSock, (struct sockaddr*)&clientAddr, &clientAddrLen);
-
-        if (clientSock < 0) {
-            if (!flag) break; // Interrupted by shutdown signal
-            continue;
-        }
-
-        char ipStr[INET_ADDRSTRLEN];
-        inet_ntop(AF_INET, &clientAddr.sin_addr, ipStr, sizeof(ipStr));
-
-        ClientInfo clientInfo;
-        clientInfo.sock = clientSock;
-        clientInfo.address = string(ipStr);
-        clientInfo.port = ntohs(clientAddr.sin_port);
-        clientInfo.arrivedAt = time(nullptr);
-
-        // Lock queue mutex to safely check size and enqueue
-        lock_guard<mutex> lock(queueMutex);
-        if (pendingClients.size() >= MAX_PENDING_CLIENTS) {
-            sendError(clientSock, "server busy, try again later");
-#ifdef _WIN32
-            closesocket(clientSock);
-#else
-            close(clientSock);
-#endif
-        }
-        else {
-            pendingClients.enqueue(clientInfo);
-        }
-    }
+    // Repeat: accept() a new client. 
+    //  If pendingClients.size() is already MAX_PENDING_CLIENTS: unlock, sendError "server busy, try again later",
+    // else
+    // Lock queueMutex.
+    //   close the client, and go on.
+    //   Otherwise enqueue the client socket.
+    // Never wait for the server here, so new clients are always accepted quickly.
+    // If accept() fails, print the error and keep going (do not end the thread).
 }
-
 void dispatcherLoop()
 {
-    // Runs in the main thread and processes clients sequentially
-    while (flag) {
-        ClientInfo client;
-        bool hasClient = false;
-
-        {
-            lock_guard<mutex> lock(queueMutex);
-            if (!pendingClients.isEmpty()) {
-                client = pendingClients.dequeue();
-                hasClient = true;
-            }
-        }
-
-        if (hasClient) {
-            relayOneClient(client);
-        }
-        else {
-            // Sleep briefly to prevent busy waiting when the queue is empty
-            this_thread::sleep_for(chrono::milliseconds(50));
-        }
-    }
+    // This runs in the main thread and never ends.
+    // Repeat:
+    //   Lock queueMutex, take ONE client out of the queue if there is one, unlock.
+    //   If we got a client: call relayOneClient(). The next client is taken out of the queue only after this one is finished.
 }
 
 void handler(int sg) {
     (void)sg;
     flag = 0;
 }
-
-int main(int argc, char* argv[])
+int main(int argc, char *argv[])
 {
-    // Optional argument overrides for ports
-    if (argc >= 2) {
-        lbPort = stoi(argv[1]);
-    }
-    if (argc >= 3) {
-        serverPort = stoi(argv[2]);
-    }
 
-    #ifdef _WIN32
-    // Initialize Winsock for Windows environments
-    WSADATA wsaData;
-    if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
-        cerr << "[Error] WSAStartup failed." << endl;
-        return 1;
-    }
-    #endif
-
-    signal(SIGINT, handler); // Handle Ctrl+C safely
-
-    // 1. Create listen socket
-    int listenSock = createListenSocket(lbPort);
-    cout << "[Load Balancer] Running on port " << lbPort << ", proxying to server port " << serverPort << "..." << endl;
-
-    // 2. Start acceptor thread and detach it
-    thread acceptor(acceptLoop, listenSock);
-    acceptor.detach();
-
-    // 3. Run dispatcher loop in the main thread
-    dispatcherLoop();
-
-    // Cleanup listen socket on exit
-    #ifdef _WIN32
-    closesocket(listenSock);
-    WSACleanup();
-    #else
-    close(listenSock);
-    #endif
-
-    cout << "[Load Balancer] Shutting down gracefully." << endl;
+    signal(SIGINT, handler); // whenever ctrl+c will be pressed to exit the program the flag wll be set so insead of using infinite loop you can loop on flag to safely close things and exit
+    // 2. listenSock = createListenSocket(LB_PORT).
+    // 3. Start a thread that runs acceptLoop(listenSock) and detach it.
+    // 4. Call dispatcherLoop().
     return 0;
 }
