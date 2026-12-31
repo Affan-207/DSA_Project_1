@@ -410,26 +410,89 @@ void printSnapshot(int32_t step, int32_t totalSteps, const Snapshot &s); // defi
 
 bool showCurrent(DebugSession &s)
 {
-    // Read the snapshot at s.currentStep, call printSnapshot, delete the snapshot.
-    // If readSnapshotAt returns nullptr, print "damaged .tdbg file" and return false.
+    Snapshot *snap = readSnapshotAt(s.reader, (int32_t)s.currentStep);
+    if (snap == NULL)
+    {
+        cout << "damaged .tdbg file\n";
+        return false;
+    }
+
+    printSnapshot((int32_t)s.currentStep, s.reader.header.stepCount, *snap);
+    delete snap;
+    return true;
 }
+
 bool moveBy(DebugSession &s, int32_t delta)
 {
+    if (!s.active)
+    {
+        cout << "no active session; run start <file> first\n";
+        return false;
+    }
+
+    // Clamp inside [0, stepCount - 1] so next/prv/jmp never read out of bounds
+    int64_t nextStep = s.currentStep + (int64_t)delta;
+    if (nextStep < 0)
+    {
+        nextStep = 0;
+    }
+    if (nextStep >= s.reader.header.stepCount)
+    {
+        nextStep = s.reader.header.stepCount - 1;
+    }
+
+    s.currentStep = nextStep;
+    return showCurrent(s);
 }
+
 bool cmdStart(DebugSession &s, const string &sourcePath)
 {
-    // 1. requestDebugFile with host and port, saving to TDBG_FILE.
-    // 2. If it fails, print the error text and return false. Keep the old session as it was.
-    // 3. Open the new file with openTdbg into a NEW local TdbgReader.
-    //    If that fails, print "server sent a damaged .tdbg file", keep the old session, return false.
-    // 4. Only now close the old reader (if s.active), then put the new reader into s,
-    //    set s.currentStep = 0 and s.active = true.
-    // 5. Show step 1 with showCurrent(s).
+    // 1. Download fresh .tdbg via load balancer
+    string err;
+    if (!requestDebugFile(sourcePath, TDBG_FILE, err))
+    {
+        cout << err << "\n";
+        return false;
+    }
+
+    // 2. Validate in a separate reader before touching the active session
+    TdbgReader newReader;
+    newReader.fp = NULL;
+    newReader.index.clear();
+    if (!openTdbg(TDBG_FILE, newReader))
+    {
+        cout << "server sent a damaged .tdbg file\n";
+        return false;
+    }
+
+    // 3. Swap into s only after the new file is open and verified
+    closeSession(s);
+    s.reader = newReader;
+    s.currentStep = 0;
+    s.active = true;
+
+    return showCurrent(s);
 }
-bool cmdNext(DebugSession &s) {}
-bool cmdPrv(DebugSession &s) {}
-bool cmdJmpNext(DebugSession &s, int32_t n) {}
-bool cmdJmpPrv(DebugSession &s, int32_t n) { }
+
+bool cmdNext(DebugSession &s)
+{
+    return moveBy(s, 1);
+}
+
+bool cmdPrv(DebugSession &s)
+{
+    return moveBy(s, -1);
+}
+
+bool cmdJmpNext(DebugSession &s, int32_t n)
+{
+    return moveBy(s, n);
+}
+
+bool cmdJmpPrv(DebugSession &s, int32_t n)
+{
+    return moveBy(s, -n);
+}
 
 // =============================================================================================
 // PART E: PRINTING
