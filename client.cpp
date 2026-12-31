@@ -1,3 +1,5 @@
+client.cpp
+100%
 // ======================= TIME-TRAVEL DEBUGGER - CLIENT TEMPLATE =======================
 
 // The client never talks to the server directly. It only talks to the load balancer.
@@ -13,33 +15,15 @@
 //   next, prv, jmp -> moveBy() (Part D) -> readSnapshotAt() (Part B) -> printSnapshot() (Part E)
 
 #include <iostream>
-#include <sstream>
 #include <string>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <vector>
-#include <signal.h>
-
-#ifdef _WIN32
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#pragma comment(lib, "ws2_32.lib")
-#include <windows.h>
-// Define POSIX ssize_t for Windows/MSVC
-typedef SSIZE_T ssize_t;
-// Map shutdown flags if needed
-#ifndef SHUT_WR
-#define SHUT_WR SD_SEND
-#endif
-#else
 #include <unistd.h>
+#include <signal.h>
+#include <vector>
 #include <sys/socket.h>
-#include <netinet/in.h>
-#include <arpa/inet.h>
-#endif
-
 #include "helper.h"
 using namespace std;
 
@@ -49,7 +33,7 @@ const char *PROMPT = "ttdb> ";
 const int IO_BUFFER_SIZE = 64 * 1024;     // fixed buffer for streaming files to and from the socket
 const char *TDBG_FILE = "ttdb_last.tdbg"; // where the downloaded .tdbg is saved
 const int MAX_JUMP = 1000000000;          // biggest n accepted by jmp
-string LB_HOST = "127.0.0.0";
+string LB_HOST = "127.0.0.1";
 int LB_PORT = 5000;
 
 // These two must be the same as in Phase 1
@@ -69,7 +53,7 @@ struct Frame
     string func_name;
     int32_t argc;
     Variable argv[MAX_VARS_PER_FRAME];
-    int32_t returnLine;
+    int64_t returnLine;
     Variable locals[MAX_VARS_PER_FRAME];
     int32_t localCount;
 };
@@ -104,178 +88,207 @@ struct DebugSession
 // PART A: TALKING TO THE LOAD BALANCER
 // =============================================================================================
 
-bool recvAll(int sock, char* buf, size_t n)
+bool recvAll(int sock, char *buf, size_t n)
 {
-    size_t totalReceived = 0;
-    while (totalReceived < n) {
-        ssize_t bytesRead = recv(sock, buf + totalReceived, n - totalReceived, 0);
-        if (bytesRead <= 0) {
-            return false; // Connection closed or error
+    size_t got = 0;
+
+    // Loop until all n bytes are read or EOF/error occurs
+    while (got < n)
+    {
+        ssize_t rc = recv(sock, buf + got, n - got, 0);
+        if (rc <= 0)
+        {
+            return false;
         }
-        totalReceived += bytesRead;
+        got = got + (size_t)rc;
     }
+
     return true;
 }
 
-bool sendAll(int sock, const char* buf, size_t n)
+bool sendAll(int sock, const char *buf, size_t n)
 {
-    size_t totalSent = 0;
-    while (totalSent < n) {
-        int flags = 0;
+    size_t sent = 0;
 
-        #ifdef MSG_NOSIGNAL
-                flags |= MSG_NOSIGNAL;
-        #endif
-
-        ssize_t bytesSent = send(sock, buf + totalSent, n - totalSent, flags);
-        if (bytesSent <= 0) {
-            return false; // Connection failed or socket closed
+    // Loop until all n bytes are sent (MSG_NOSIGNAL avoids SIGPIPE on Linux/WSL)
+    while (sent < n)
+    {
+        ssize_t rc = send(sock, buf + sent, n - sent, MSG_NOSIGNAL);
+        if (rc <= 0)
+        {
+            return false;
         }
-        totalSent += bytesSent;
+        sent = sent + (size_t)rc;
     }
+
     return true;
 }
-int connectToHost(const char* host, int port)
+
+int connectToHost(const char *host, int port)
 {
-    int sock = socket(AF_INET, SOCK_STREAM, 0);
-    if (sock < 0) return -1;
-
-    sockaddr_in servAddr;
-    memset(&servAddr, 0, sizeof(servAddr));
-    servAddr.sin_family = AF_INET;
-    servAddr.sin_port = htons(port);
-
-    if (inet_pton(AF_INET, host, &servAddr.sin_addr) <= 0) {
-        #ifdef _WIN32
-                closesocket(sock);
-        #else
-                close(sock);
-        #endif
-
+    int sock = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (sock < 0)
+    {
         return -1;
     }
 
-    if (connect(sock, (struct sockaddr*)&servAddr, sizeof(servAddr)) < 0) {
-        #ifdef _WIN32
-            closesocket(sock);
-        #else
-            close(sock);
-        #endif
+    sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+
+    if (inet_pton(AF_INET, host, &addr.sin_addr) <= 0)
+    {
+        close(sock);
+        return -1;
+    }
+
+    if (connect(sock, (sockaddr *)&addr, sizeof(addr)) < 0)
+    {
+        close(sock);
         return -1;
     }
 
     return sock;
 }
 
-bool uploadSource(int sock, const char* sourcePath)
+bool uploadSource(int sock, const char *sourcePath)
 {
-    FILE* f = fopen(sourcePath, "rb");
-    if (!f) return false;
-
-    uint32_t checksum = 0;
-    char buffer[IO_BUFFER_SIZE];
-
-    while (size_t bytesRead = fread(buffer, 1, sizeof(buffer), f)) {
-        // Update running checksum for the chunk
-        for (size_t i = 0; i < bytesRead; ++i) {
-            checksum = (checksum * 33) + static_cast<unsigned char>(buffer[i]);
-        }
-        if (!sendAll(sock, buffer, bytesRead)) {
-            fclose(f);
-            return false;
-        }
-    }
-    fclose(f);
-
-    // Append 4-byte checksum trailer at the end of the upload stream
-    if (!sendAll(sock, reinterpret_cast<const char*>(&checksum), sizeof(checksum))) {
+    FILE *fp = fopen(sourcePath, "rb");
+    if (fp == NULL)
+    {
         return false;
     }
 
-    // Signal upload completion to the server/load balancer
+    char buf[IO_BUFFER_SIZE];
+    uint32_t sum = 0;
+
+    // Stream file in chunks while computing checksum and sending bytes
+    while (true)
+    {
+        size_t n = fread(buf, 1, sizeof(buf), fp);
+        if (n == 0)
+        {
+            break;
+        }
+
+        sum = addChecksum(sum, buf, n);
+        if (!sendAll(sock, buf, n))
+        {
+            fclose(fp);
+            return false;
+        }
+    }
+
+    fclose(fp);
+
+    // Append little-endian 4-byte checksum trailer
+    uint8_t trailer[4];
+    trailer[0] = (uint8_t)(sum & 0xFFU);
+    trailer[1] = (uint8_t)((sum >> 8) & 0xFFU);
+    trailer[2] = (uint8_t)((sum >> 16) & 0xFFU);
+    trailer[3] = (uint8_t)((sum >> 24) & 0xFFU);
+
+    if (!sendAll(sock, (const char *)trailer, 4))
+    {
+        return false;
+    }
+
+    // Half-close write side so the load balancer/server sees EOF on upload
     shutdown(sock, SHUT_WR);
     return true;
 }
 
-bool receiveResponse(int sock, const char* outTdbgPath, string& outError)
+bool receiveResponse(int sock, const char *outTdbgPath, string &outError)
 {
-    // 1. Read the 1-byte status code first
+    outError.clear();
+
     uint8_t status = 0;
-    if (!recvAll(sock, reinterpret_cast<char*>(&status), 1)) {
-        outError = "Socket closed, no reply";
+    if (!recvAll(sock, (char *)&status, 1))
+    {
+        outError = "connection closed before reply";
         return false;
     }
 
-    // Initialize running checksum including the status byte
-    uint32_t computedChecksum = 0;
-    computedChecksum = (computedChecksum * 33) + static_cast<unsigned char>(status);
+    FILE *outFp = NULL;
+    if (status == 0)
+    {
+        outFp = fopen(outTdbgPath, "wb");
+        if (outFp == NULL)
+        {
+            outError = "cannot create output .tdbg file";
+            return false;
+        }
+    }
 
-    vector<char> bodyBytes;
-    char buffer[IO_BUFFER_SIZE];
+    // Feed status byte first so the checksum covers [status][payload]
+    TrailerChecker checker;
+    checker.reset();
+    char statusByte = (char)status;
+    string ignored;
+    checker.feed(&statusByte, 1, ignored);
 
-    // Trailer tracker to hold back the last 4 bytes (the received checksum)
-    char tailBuffer[4];
-    size_t tailLen = 0;
-
-    while (true) {
-        ssize_t bytesRead = recv(sock, buffer, sizeof(buffer), 0);
-        if (bytesRead <= 0) break;
-
-        for (ssize_t i = 0; i < bytesRead; ++i) {
-            char currentByte = buffer[i];
-
-            // If tailBuffer is full, the oldest byte belongs to the body
-            if (tailLen == 4) {
-                computedChecksum = (computedChecksum * 33) + static_cast<unsigned char>(tailBuffer[0]);
-                bodyBytes.push_back(tailBuffer[0]);
-
-                // Shift tail buffer left
-                tailBuffer[0] = tailBuffer[1];
-                tailBuffer[1] = tailBuffer[2];
-                tailBuffer[2] = tailBuffer[3];
-                tailBuffer[3] = currentByte;
+    char buf[IO_BUFFER_SIZE];
+    while (true)
+    {
+        ssize_t n = recv(sock, buf, sizeof(buf), 0);
+        if (n < 0)
+        {
+            if (outFp != NULL)
+            {
+                fclose(outFp);
+                remove(outTdbgPath);
             }
-            else {
-                tailBuffer[tailLen++] = currentByte;
+            outError = "network error while reading reply";
+            return false;
+        }
+        if (n == 0)
+        {
+            break;
+        }
+
+        string bodyChunk;
+        checker.feed(buf, (size_t)n, bodyChunk);
+
+        if (!bodyChunk.empty())
+        {
+            if (status == 0)
+            {
+                fwrite(bodyChunk.data(), 1, bodyChunk.size(), outFp);
+            }
+            else
+            {
+                outError = outError + bodyChunk;
             }
         }
     }
 
-    // If we didn't even get 4 bytes for the checksum trailer, response is corrupted
-    if (tailLen < 4) {
-        outError = "response corrupted";
-        return false;
+    if (outFp != NULL)
+    {
+        fclose(outFp);
     }
 
-    // Extract the 4-byte received checksum from the tail buffer
-    uint32_t receivedChecksum = 0;
-    memcpy(&receivedChecksum, tailBuffer, 4);
-
-    // Verify trailer checksum
-    if (computedChecksum != receivedChecksum) {
+    // Verify the trailing 4-byte checksum against all bytes before it
+    if (!checker.verify())
+    {
+        if (status == 0)
+        {
+            remove(outTdbgPath);
+        }
         outError = "checksum mismatch, response corrupted";
         return false;
     }
 
-    // Handle status responses
-    if (status == 0x01) {
-        // Status 1: Payload is an error message[cite: 8]
-        outError = string(bodyBytes.begin(), bodyBytes.end());
+    if (status != 0)
+    {
+        if (outError.empty())
+        {
+            outError = "server returned an error";
+        }
         return false;
     }
-    else {
-        // Status 0: Payload is the .tdbg file[cite: 8]
-        FILE* f = fopen(outTdbgPath, "wb");
-        if (!f) {
-            outError = "Failed to create local .tdbg file";
-            return false;
-        }
-        if (!bodyBytes.empty()) {
-            fwrite(bodyBytes.data(), 1, bodyBytes.size(), f);
-        }
-        fclose(f);
-        return true;
-    }
+
+    return true;
 }
 
 // =============================================================================================
@@ -285,91 +298,15 @@ bool receiveResponse(int sock, const char* outTdbgPath, string& outError)
 // The index lets us jump straight to any step without reading the steps before it.
 // =============================================================================================
 
-bool openTdbg(const char* path, TdbgReader& r)
+bool openTdbg(const char *path, TdbgReader &r)
 {
-    // Open binary file for reading
-    FILE* f = fopen(path, "rb");
-    if (!f) return false;
-
-    // 1. Read the TTDBHeader
-    if (fread(&r.header, sizeof(TTDBHeader), 1, f) != 1) {
-        fclose(f);
-        return false;
-    }
-
-    // Verify magic bytes "TTDB"
-    if (r.header.magic[0] != 'T' || r.header.magic[1] != 'T' ||
-        r.header.magic[2] != 'D' || r.header.magic[3] != 'B') {
-        fclose(f);
-        return false;
-    }
-
-    // 2. Seek to the index offset trailer specified in the header
-    if (fseek(f, r.header.indexOffset, SEEK_SET) != 0) {
-        fclose(f);
-        return false;
-    }
-
-    // 3. Read all snapshot file offsets into the vector index
-    // There is one 8-byte int64_t offset per step/snapshot
-    r.index.resize(r.header.stepCount);
-    if (r.header.stepCount > 0) {
-        size_t readCount = fread(r.index.data(), sizeof(int64_t), r.header.stepCount, f);
-        if (readCount != static_cast<size_t>(r.header.stepCount)) {
-            fclose(f);
-            return false;
-        }
-    }
-
-    // Store the file descriptor safely in file_index (using ssize_t as handle/descriptor)
-    // Note: Alternatively, you can store FILE* if you prefer standard C file I/O across reads.
-    // Let's store the file pointer fileno or manage it per-read. A clean approach for readSnapshotAt 
-    // is to reopen or use a shared FILE* handle. Let's keep file pointer tracking simple:
-    r.file_index = reinterpret_cast<ssize_t>(f);
-
-    return true;
 }
-
-void closeTdbg(TdbgReader& r)
+void closeTdbg(TdbgReader &r)
 {
-    if (r.file_index != 0) {
-        FILE* f = reinterpret_cast<FILE*>(r.file_index);
-        if (f) {
-            fclose(f);
-        }
-        r.file_index = 0;
-    }
-    r.index.clear();
+    // Free r.index and close the file.
 }
-
-Snapshot* readSnapshotAt(TdbgReader& r, int32_t step)
+Snapshot *readSnapshotAt(TdbgReader &r, int32_t step)
 {
-    // Validate step bounds (steps are typically 0-indexed or 1-indexed depending on your setup)
-    if (step < 0 || step >= r.header.stepCount) {
-        return nullptr;
-    }
-
-    FILE* f = reinterpret_cast<FILE*>(r.file_index);
-    if (!f) return nullptr;
-
-    // Get the exact file offset for this step from the dense index trailer
-    int64_t offset = r.index[step];
-
-    // Seek to the snapshot position
-    if (fseek(f, offset, SEEK_SET) != 0) {
-        return nullptr;
-    }
-
-    // Allocate a new Snapshot on the heap
-    Snapshot* snap = new Snapshot();
-
-    // Deserialize the Snapshot struct from disk
-    if (fread(snap, sizeof(Snapshot), 1, f) != 1) {
-        delete snap;
-        return nullptr;
-    }
-
-    return snap;
 }
 
 // =============================================================================================
@@ -377,21 +314,14 @@ Snapshot* readSnapshotAt(TdbgReader& r, int32_t step)
 // There is one DebugSession variable, created in main() and passed to every command by reference.
 // =============================================================================================
 
-void initSession(DebugSession& s)
+void initSession(DebugSession &s)
 {
-    s.active_flag = 0;
-    s.currentStep = 0;
-    // TdbgReader initialization defaults can be left empty
+   
 }
-
-void closeSession(DebugSession& s)
+void closeSession(DebugSession &s)
 {
-    // If a session is active, close the reader and free file/index resources
-    if (s.active_flag) {
-        closeTdbg(s.reader);
-        s.active_flag = 0;
-    }
-    s.currentStep = 0;
+    // If active, call closeTdbg(s.reader). Then set active = false.
+    // Called when the user types quit and when the input ends.
 }
 
 // =============================================================================================
@@ -400,257 +330,71 @@ void closeSession(DebugSession& s)
 
 void printSnapshot(int32_t step, int32_t totalSteps, const Snapshot &s); // defined in Part E
 
-bool showCurrent(DebugSession& s)
+bool showCurrent(DebugSession &s)
 {
-    // Read the snapshot at the current step
-    Snapshot* snap = readSnapshotAt(s.reader, s.currentStep);
-    if (!snap) {
-        cout << "damaged .tdbg file" << endl;
-        return false;
-    }
-
-    // Print total steps from reader header
-    printSnapshot(s.currentStep + 1, s.reader.header.stepCount, *snap);
-    delete snap;
-    return true;
+    // Read the snapshot at s.currentStep, call printSnapshot, delete the snapshot.
+    // If readSnapshotAt returns nullptr, print "damaged .tdbg file" and return false.
 }
-
-bool moveBy(DebugSession& s, int32_t delta)
+bool moveBy(DebugSession &s, int32_t delta)
 {
-    if (!s.active_flag) {
-        cout << "No active session. Use 'start <source>' first." << endl;
-        return false;
-    }
-
-    int64_t targetStep = s.currentStep + delta;
-
-    // Bounds check against total steps
-    if (targetStep < 0) {
-        cout << "Already at the first step." << endl;
-        return false;
-    }
-    if (targetStep >= s.reader.header.stepCount) {
-        cout << "Already at the final step (total steps: " << s.reader.header.stepCount << ")." << endl;
-        return false;
-    }
-
-    s.currentStep = targetStep;
-    return showCurrent(s);
 }
-
-bool cmdStart(DebugSession& s, const string& sourcePath)
+bool cmdStart(DebugSession &s, const string &sourcePath)
 {
-    // 1. Connect to Load Balancer and request debug file
-    int sock = connectToHost(LB_HOST.c_str(), LB_PORT);
-    if (sock < 0) {
-        cout << "Failed to connect to load balancer at " << LB_HOST << ":" << LB_PORT << endl;
-        return false;
-    }
-
-    if (!uploadSource(sock, sourcePath.c_str())) {
-        cout << "Failed to upload source file." << endl;
-        #ifdef _WIN32
-                closesocket(sock);
-        #else
-                close(sock);
-        #endif
-        return false;
-    }
-
-    string errorMsg;
-    bool success = receiveResponse(sock, TDBG_FILE, errorMsg);
-
-        #ifdef _WIN32
-            closesocket(sock);
-        #else
-            close(sock);
-        #endif
-
-    if (!success) {
-        cout << "Error: " << errorMsg << endl;
-        return false; // Keep old session as it was
-    }
-
-    // 2. Open the newly downloaded .tdbg file into a NEW local TdbgReader
-    TdbgReader newReader;
-    if (!openTdbg(TDBG_FILE, newReader)) {
-        cout << "server sent a damaged .tdbg file" << endl;
-        return false; // Keep old session safe
-    }
-
-    // 3. Close the old reader if active, swap in the new reader
-    if (s.active_flag) {
-        closeTdbg(s.reader);
-    }
-
-    s.reader = newReader;
-    s.currentStep = 0;
-    s.active_flag = 1;
-
-    // 4. Show step 1
-    return showCurrent(s);
+    // 1. requestDebugFile with host and port, saving to TDBG_FILE.
+    // 2. If it fails, print the error text and return false. Keep the old session as it was.
+    // 3. Open the new file with openTdbg into a NEW local TdbgReader.
+    //    If that fails, print "server sent a damaged .tdbg file", keep the old session, return false.
+    // 4. Only now close the old reader (if s.active), then put the new reader into s,
+    //    set s.currentStep = 0 and s.active = true.
+    // 5. Show step 1 with showCurrent(s).
 }
+bool cmdNext(DebugSession &s) {}
+bool cmdPrv(DebugSession &s) {}
+bool cmdJmpNext(DebugSession &s, int32_t n) {}
+bool cmdJmpPrv(DebugSession &s, int32_t n) { }
 
-bool cmdNext(DebugSession& s)
-{
-    return moveBy(s, 1);
-}
-
-bool cmdPrv(DebugSession& s)
-{
-    return moveBy(s, -1);
-}
-
-bool cmdJmpNext(DebugSession& s, int32_t n)
-{
-    return moveBy(s, n);
-}
-
-bool cmdJmpPrv(DebugSession& s, int32_t n)
-{
-    return moveBy(s, -n);
-}
 // =============================================================================================
 // PART E: PRINTING
 // =============================================================================================
 
-void printSnapshot(int32_t step, int32_t totalSteps, const Snapshot& s)
+void printSnapshot(int32_t step, int32_t totalSteps, const Snapshot &s)
 {
-    cout << "\n========================================" << endl;
-    cout << " STEP " << step << " of " << totalSteps << " " << endl;
-    cout << "========================================" << endl;
-    cout << "Stack Depth: " << s.stackDepth << endl;
-
-    for (int32_t i = 0; i < s.stackDepth; ++i) {
-        const Frame& f = s.callStack[i];
-        cout << "  [" << i << "] Function: " << f.func_name << " (Return Line: " << f.returnLine << ")" << endl;
-
-        // Print arguments
-        for (int32_t argIdx = 0; argIdx < f.argc; ++argIdx) {
-            cout << "      Arg: " << f.argv[argIdx].name << " = " << f.argv[argIdx].value << endl;
-        }
-
-        // Print local variables
-        for (int32_t locIdx = 0; locIdx < f.localCount; ++locIdx) {
-            cout << "      Local: " << f.locals[locIdx].name << " = " << f.locals[locIdx].value << endl;
-        }
-    }
-    cout << "----------------------------------------" << endl;
 }
-
 void printHelp()
 {
-    cout << "Available Commands:" << endl;
-    cout << "  start <source_file>  - Upload source code and start debugging session" << endl;
-    cout << "  next                 - Move forward 1 step" << endl;
-    cout << "  prv                  - Move backward 1 step" << endl;
-    cout << "  jmp next <n>         - Jump forward n steps" << endl;
-    cout << "  jmp prv <n>          - Jump backward n steps" << endl;
-    cout << "  help                 - Show this help text" << endl;
-    cout << "  quit (or exit)       - Exit the debugger" << endl;
+    // Print the commands
 }
+
 // =============================================================================================
 // PART F: THE INFINITE LOOP
 // =============================================================================================
 
-
-
-bool runCommand(DebugSession& s, const string& line, bool& quitRequested)
+bool runCommand(DebugSession &s, const string &line, bool &quitRequested)
 {
-    stringstream ss(line);
-    string token;
-    vector<string> words;
-
-    while (ss >> token) {
-        words.push_back(token);
-    }
-
-    if (words.empty()) return true;
-
-    // Optional: Drop leading "ttdb" prefix if typed by user
-    size_t startIdx = 0;
-    if (words[0] == PROGRAM_NAME) {
-        startIdx = 1;
-    }
-
-    if (startIdx >= words.size()) return true;
-
-    string cmd = words[startIdx];
-
-    if (cmd == "help") {
-        printHelp();
-        return true;
-    }
-    else if (cmd == "quit" || cmd == "exit") {
-        quitRequested = true;
-        return true;
-    }
-    else if (cmd == "start") {
-        if (startIdx + 1 < words.size()) {
-            return cmdStart(s, words[startIdx + 1]);
-        }
-        else {
-            cout << "Usage: start <source_file_path>" << endl;
-            return false;
-        }
-    }
-    else if (cmd == "next") {
-        return cmdNext(s);
-    }
-    else if (cmd == "prv") {
-        return cmdPrv(s);
-    }
-    else if (cmd == "jmp") {
-        if (startIdx + 2 < words.size()) {
-            string direction = words[startIdx + 1];
-            int32_t n = stoi(words[startIdx + 2]);
-            if (direction == "next") {
-                return cmdJmpNext(s, n);
-            }
-            else if (direction == "prv") {
-                return cmdJmpPrv(s, n);
-            }
-        }
-        cout << "Usage: jmp next <n> OR jmp prv <n>" << endl;
-        return false;
-    }
-
-    cout << "Unknown command. Type 'help' for options." << endl;
-    printHelp();
-    return false;
+    // 1. Split the line into words.
+    // 2. If the first word is "ttdb", drop it.
+    // 3. Match the first word:
+    //      start      -> needs a path after it, then cmdStart
+    //      next       -> no more words, then cmdNext
+    //      prv        -> no more words, then cmdPrv
+    //      jmp        -> second word "next" or "prv", third word a positive number ,
+    //                    then cmdJmpNext or cmdJmpPrv
+    //      help       -> printHelp
+    //      quit, exit -> set quitRequested = true
+    // 4. For anything else, or a wrong number of words, print "unknown command" and the help text, and return false.
 }
-
-int main(int argc, char* argv[])
+int main(int argc, char *argv[])
 {
-    // Handle command-line arguments for host/port if provided
-    if (argc >= 2) {
-        LB_HOST = argv[1];
-    }
-    if (argc >= 3) {
-        LB_PORT = stoi(argv[2]);
-    }
+    // you get string LB_HOST and int LB_PORT = 0 in arguments of this main function. 
 
-    DebugSession session;
-    initSession(session);
+    // DebugSession session; initSession(session);
+    // Print a short welcome and the help text.
+    //
+    // Infinite loop:
+    //   if quitRequested, break
+    //
+    // After the loop: closeSession(session) and return 0.
+    // Never exit the loop because of an error. Only quit or the end of the input leaves it.
 
-    cout << "========================================" << endl;
-    cout << "    TIME-TRAVEL DEBUGGER CLIENT (TTDB)  " << endl;
-    cout << "========================================" << endl;
-    printHelp();
-
-    string inputLine;
-    bool quitRequested = false;
-
-    while (!quitRequested) {
-        cout << PROMPT;
-        if (!getline(cin, inputLine)) {
-            break; // End of input stream (EOF)
-        }
-
-        runCommand(session, inputLine, quitRequested);
-    }
-
-    closeSession(session);
-    cout << "Exiting TTDB. Goodbye!" << endl;
-    return 0;
 }
+Displaying client.cpp.Next
