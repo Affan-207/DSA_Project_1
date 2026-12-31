@@ -297,32 +297,161 @@ bool validateProgram(const char *sourcePath)
 //
 //
 
+// PASS 0x1: RESOLVE() -> resolve.bin
 int64_t writeResolveRecord(FILE *f, int64_t offsetField, const string &text)
 {
-    // writes one [offset(8B)][size(4B)][string] record at the current file position
-    // returns this record's own starting byte position
+    // Remember where this record starts in resolve.bin
+    int64_t recordStart = ftell(f);
+
+    // Size of the raw line text (4 bytes)
+    int32_t strSize = (int32_t)text.size();
+
+    // Write [offset(8B)][size(4B)][string]
+    fwrite(&offsetField, sizeof(int64_t), 1, f);
+    fwrite(&strSize, sizeof(int32_t), 1, f);
+    if (strSize > 0)
+    {
+        fwrite(text.data(), 1, strSize, f);
+    }
+
+    return recordStart;
 }
+
 int64_t readResolveRecord(FILE *f, string &outText)
 {
-    // reads one record at the current position and advances past it, returns the offset field - the raw line text comes back untouched in outText.
+    int64_t offsetField = 0;
+    int32_t strSize = 0;
+
+    // Read offset (8B) and string size (4B)
+    if (fread(&offsetField, sizeof(int64_t), 1, f) != 1)
+    {
+        return -1;
+    }
+    if (fread(&strSize, sizeof(int32_t), 1, f) != 1)
+    {
+        return -1;
+    }
+
+    // Read raw line text untouched
+    outText.resize(strSize);
+    if (strSize > 0)
+    {
+        if (fread(&outText[0], 1, strSize, f) != (size_t)strSize)
+        {
+            return -1;
+        }
+    }
+
+    return offsetField;
 }
+
 int64_t resolveProgram(const char *sourcePath, const char *resolveBinPath)
 {
     FuncEntry funcArray[MAX_FUNCS];
     int32_t funcCount = 0;
     PendingPatch patches[MAX_PATCHES];
     int32_t patchCount = 0;
-    // Every source line becomes one record holding the raw line, as-is.
-    // resolve() only PEEKS at the leading word(s) -- enough to spot FUNC
-    // (remember its position) and CALL (remember which function it needs
-    // and where its offset field sits).
-    // Once the whole file is written, every CALL's offset field is patched
-    // with its target's position. Patching happens after the full write
-    // Returns the byte offset of main's FUNC header record.
-    // if there is no main return the error 
+
+    ifstream in(sourcePath);
+    if (!in.is_open())
+    {
+        return -1;
+    }
+
+    // Open resolve.bin for reading and writing so we can patch CALL offsets later
+    FILE *out = fopen(resolveBinPath, "w+b");
+    if (out == NULL)
+    {
+        in.close();
+        return -1;
+    }
+
+    string line;
+    int64_t currentOffset = 0;
+
+    // Step 1: Write every nonblank source line as a record and record funcs/calls
+    while (readSourceLine(in, line))
+    {
+        int64_t recordPos = writeResolveRecord(out, currentOffset, line);
+
+        string kw = firstWord(line);
+        string name = secondWord(line);
+
+        if (kw == "func")
+        {
+            if (funcCount < MAX_FUNCS)
+            {
+                funcArray[funcCount].funcName = name;
+                funcArray[funcCount].byteOffsetInResolveBin = recordPos;
+                funcCount++;
+            }
+        }
+        else if (kw == "call")
+        {
+            if (patchCount < MAX_PATCHES)
+            {
+                patches[patchCount].byteOffsetOfOffsetField = recordPos;
+                patches[patchCount].targetFuncName = name;
+                patchCount++;
+            }
+        }
+
+        // Advance offset using: offset + 8 + 4 + string_size
+        currentOffset = currentOffset + 8 + 4 + (int64_t)line.size();
+    }
+
+    in.close();
+
+    // Step 2: Patch every CALL's 8-byte offset field with its target function's offset
+    for (int32_t i = 0; i < patchCount; i++)
+    {
+        int64_t targetOffset = -1;
+
+        for (int32_t j = 0; j < funcCount; j++)
+        {
+            if (funcArray[j].funcName == patches[i].targetFuncName)
+            {
+                targetOffset = funcArray[j].byteOffsetInResolveBin;
+                break;
+            }
+        }
+
+        // Undefined function called
+        if (targetOffset == -1)
+        {
+            fclose(out);
+            return -1;
+        }
+
+        // Seek back to the record's offset field and overwrite it
+        fseek(out, patches[i].byteOffsetOfOffsetField, SEEK_SET);
+        fwrite(&targetOffset, sizeof(int64_t), 1, out);
+    }
+
+    fflush(out);
+    fclose(out);
+
+    // Step 3: Find and return main's byte offset
+    for (int32_t i = 0; i < funcCount; i++)
+    {
+        if (funcArray[i].funcName == "main")
+        {
+            return funcArray[i].byteOffsetInResolveBin;
+        }
+    }
+
+    // main does not exist
+    return -1;
 }
 
+//
+//
+//
 // PASS 0x2: EXECUTION (tokenization happens here)
+//
+//
+//
+
 enum TokenType
 {
     KEYWORD,
