@@ -1,32 +1,10 @@
-// ======================= TIME-TRAVEL DEBUGGER - LOAD BALANCER TEMPLATE =======================
-
-// What load balancer does:
-//   1. Many clients can connect at the same time. Each one sends one string (the source code). 
-//   2. Clients wait in a queue (first come, first served).
-//   3. For each client, in order: make sure the server is running (start it with system() if not),
-//      pass the string to the server, pass the server's reply back to the client.
-//
-// It does not read or understand the messages. It only moves bytes.
-// The only messages it writes itself are errors ("server busy", "server failed to start").
-//
-// Two threads:
-//   acceptor thread (acceptLoop) -> takes new clients and puts them in the queue. It never waits for the server.
-//   main thread (dispatcherLoop) -> takes ONE client out of the queue and serves it completely, then the next.
-//
-// How the server is started:
-//   system("./server 5001 &");
-//   The "&" is required. Without it, system() waits until the server exits and the load balancer freezes.
-//
-//
-// What the server program must do (the load balancer depends on this):
-//   - it takes its port as the first argument, for example: ./server 5001
-//   - it reads the string until the connection's write side is closed (recv returns 0)
-//   - it sends its reply as [status: 1 byte][payload], then closes the connection 
-
+// ======================= TIME-TRAVEL DEBUGGER - LOAD BALANCER =======================
 
 #include <iostream>
 #include <string>
 #include <cstdlib>
+#include <cstring>
+#include <ctime>
 #include <thread>
 #include <mutex>
 #include <unistd.h>
@@ -37,22 +15,18 @@
 #include "helper.h"
 using namespace std;
 
-
 // ---- Constants ----
 const char *SERVER_PATH = "./server";      // the program we start when the server is down
-const int IO_BUFFER_SIZE = 64 * 1024;      // fixed buffer for moving bytes
 const int LISTEN_BACKLOG = 16;             // connections the OS holds until accept() takes them
 const int MAX_PENDING_CLIENTS = 8;         // clients allowed to wait in our queue. More than this get "server busy".
 const int STARTUP_MAX_ATTEMPTS = 50;       // after starting the server, how many times we try to connect
 const int STARTUP_POLL_INTERVAL_MS = 100;  // wait between those tries (50 x 100 ms = 5 seconds in total)
 int lbPort = 5000;
-string serverHost = "127.0.0.0";
+string serverHost = "127.0.0.1";
 int serverPort = 5001;
-
 
 // ---- Queue: here it holds client sockets (int). ----
 // Implement it yourself, do not use std::queue.
-template <typename T>
 template <typename T>
 class Queue
 {
@@ -141,7 +115,6 @@ struct ClientInfo
 Queue<ClientInfo> pendingClients;
 mutex queueMutex;
 sig_atomic_t flag = 1;
-
 
 // ---- Basic socket helpers ----
 bool sendAll(int sock, const char *buf, size_t n)
@@ -242,7 +215,6 @@ int connectToServer(const char *host, int port)
 // PART 1: WAKING UP THE SERVER IF IT IS DOWN
 // =============================================================================================
 
-
 bool startServer(int port)
 {
     string cmd = string(SERVER_PATH) + " " + to_string(port) + " &";
@@ -279,7 +251,6 @@ int connectToServerWithWakeup()
 // =============================================================================================
 // PART 2: PASSING THE STRING AND THE REPLY (one client, called by the main thread only)
 // =============================================================================================
-
 
 void relayOneClient(ClientInfo &c)
 {
@@ -332,7 +303,6 @@ void relayOneClient(ClientInfo &c)
 // =============================================================================================
 // PART 3: THE TWO THREADS
 // =============================================================================================
-
 
 void acceptLoop(int listenSock)
 {

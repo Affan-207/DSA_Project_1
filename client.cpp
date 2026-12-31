@@ -1,18 +1,4 @@
-client.cpp
-100%
-// ======================= TIME-TRAVEL DEBUGGER - CLIENT TEMPLATE =======================
-
-// The client never talks to the server directly. It only talks to the load balancer.
-// The load balancer wakes the server up if it is down, so the client does not care.
-// The first "start" may just take a bit longer.
-//
-// The network is used ONLY by "start". After the .tdbg file is downloaded,
-// next / prv / jmp read that file on the local disk. They never contact the load balancer.
-//
-// How the pieces fit together:
-//   main loop -> readCommand -> runCommand
-//   start -> cmdStart()  -> requestDebugFile() (Part A) -> openTdbg() (Part B) -> shows step 1
-//   next, prv, jmp -> moveBy() (Part D) -> readSnapshotAt() (Part B) -> printSnapshot() (Part E)
+// ======================= TIME-TRAVEL DEBUGGER - CLIENT =======================
 
 #include <iostream>
 #include <string>
@@ -20,68 +6,37 @@ client.cpp
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
+#include <sstream>
 #include <unistd.h>
 #include <signal.h>
-#include <vector>
 #include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #include "helper.h"
 using namespace std;
 
 // ---- Constants ----
 const char *PROGRAM_NAME = "ttdb";
 const char *PROMPT = "ttdb> ";
-const int IO_BUFFER_SIZE = 64 * 1024;     // fixed buffer for streaming files to and from the socket
-const char *TDBG_FILE = "ttdb_last.tdbg"; // where the downloaded .tdbg is saved
-const int MAX_JUMP = 1000000000;          // biggest n accepted by jmp
+const char *TDBG_FILE = "ttdb_last.tdbg";
+const int MAX_JUMP = 1000000000;
 string LB_HOST = "127.0.0.1";
 int LB_PORT = 5000;
-
-// These two must be the same as in Phase 1
-
-const int MAX_VARS_PER_FRAME = 16;
-const int MAX_STACK_DEPTH = 64;
-
-
-// ---- Structs (same as Phase 1, so the file can be read back exactly as it was written) ----
-struct Variable
-{
-    string name;
-    int32_t value;
-};
-struct Frame
-{
-    string func_name;
-    int32_t argc;
-    Variable argv[MAX_VARS_PER_FRAME];
-    int64_t returnLine;
-    Variable locals[MAX_VARS_PER_FRAME];
-    int32_t localCount;
-};
-struct Snapshot
-{
-    Frame callStack[MAX_STACK_DEPTH];
-    int32_t stackDepth;
-};
-struct TTDBHeader 
-{
-    char magic[4]; // "TTDB"
-    int32_t version;
-    int32_t stepCount;
-    int64_t indexOffset;
-};
 
 // ---- Structs only the client needs ----
 struct TdbgReader
 {
-    ssize_t file_index;
+    FILE *fp;
     TTDBHeader header;
     vector<int64_t> index;
 };
+
 struct DebugSession
 {
-    int active_flag;     // false until a "start" has worked
-    TdbgReader reader;   // the .tdbg file stays open for the whole session
-    int64_t currentStep; 
+    bool active;
+    TdbgReader reader;
+    int64_t currentStep;
 };
 
 // =============================================================================================
@@ -91,8 +46,6 @@ struct DebugSession
 bool recvAll(int sock, char *buf, size_t n)
 {
     size_t got = 0;
-
-    // Loop until all n bytes are read or EOF/error occurs
     while (got < n)
     {
         ssize_t rc = recv(sock, buf + got, n - got, 0);
@@ -102,15 +55,12 @@ bool recvAll(int sock, char *buf, size_t n)
         }
         got = got + (size_t)rc;
     }
-
     return true;
 }
 
 bool sendAll(int sock, const char *buf, size_t n)
 {
     size_t sent = 0;
-
-    // Loop until all n bytes are sent (MSG_NOSIGNAL avoids SIGPIPE on Linux/WSL)
     while (sent < n)
     {
         ssize_t rc = send(sock, buf + sent, n - sent, MSG_NOSIGNAL);
@@ -120,7 +70,6 @@ bool sendAll(int sock, const char *buf, size_t n)
         }
         sent = sent + (size_t)rc;
     }
-
     return true;
 }
 
@@ -163,7 +112,6 @@ bool uploadSource(int sock, const char *sourcePath)
     char buf[IO_BUFFER_SIZE];
     uint32_t sum = 0;
 
-    // Stream file in chunks while computing checksum and sending bytes
     while (true)
     {
         size_t n = fread(buf, 1, sizeof(buf), fp);
@@ -182,7 +130,6 @@ bool uploadSource(int sock, const char *sourcePath)
 
     fclose(fp);
 
-    // Append little-endian 4-byte checksum trailer
     uint8_t trailer[4];
     trailer[0] = (uint8_t)(sum & 0xFFU);
     trailer[1] = (uint8_t)((sum >> 8) & 0xFFU);
@@ -194,7 +141,6 @@ bool uploadSource(int sock, const char *sourcePath)
         return false;
     }
 
-    // Half-close write side so the load balancer/server sees EOF on upload
     shutdown(sock, SHUT_WR);
     return true;
 }
@@ -221,7 +167,6 @@ bool receiveResponse(int sock, const char *outTdbgPath, string &outError)
         }
     }
 
-    // Feed status byte first so the checksum covers [status][payload]
     TrailerChecker checker;
     checker.reset();
     char statusByte = (char)status;
@@ -268,7 +213,6 @@ bool receiveResponse(int sock, const char *outTdbgPath, string &outError)
         fclose(outFp);
     }
 
-    // Verify the trailing 4-byte checksum against all bytes before it
     if (!checker.verify())
     {
         if (status == 0)
@@ -291,11 +235,29 @@ bool receiveResponse(int sock, const char *outTdbgPath, string &outError)
     return true;
 }
 
+bool requestDebugFile(const string &sourcePath, const char *outTdbgPath, string &outError)
+{
+    int sock = connectToHost(LB_HOST.c_str(), LB_PORT);
+    if (sock < 0)
+    {
+        outError = "failed to connect to load balancer";
+        return false;
+    }
+
+    if (!uploadSource(sock, sourcePath.c_str()))
+    {
+        close(sock);
+        outError = "failed to upload source file";
+        return false;
+    }
+
+    bool ok = receiveResponse(sock, outTdbgPath, outError);
+    close(sock);
+    return ok;
+}
+
 // =============================================================================================
 // PART B: READING THE .tdbg FILE
-// File layout (written by Phase 1):
-//   header | snapshot 0 | snapshot 1 | ... | index (one 8 byte offset per snapshot)
-// The index lets us jump straight to any step without reading the steps before it.
 // =============================================================================================
 
 bool openTdbg(const char *path, TdbgReader &r)
@@ -309,7 +271,6 @@ bool openTdbg(const char *path, TdbgReader &r)
         return false;
     }
 
-    // 1. Read and validate TTDBHeader
     TTDBHeader hdr;
     if (fread(&hdr, sizeof(TTDBHeader), 1, fp) != 1)
     {
@@ -323,14 +284,12 @@ bool openTdbg(const char *path, TdbgReader &r)
         return false;
     }
 
-    // 2. Jump to the index table at the end of the file
     if (fseek(fp, (long)hdr.indexOffset, SEEK_SET) != 0)
     {
         fclose(fp);
         return false;
     }
 
-    // 3. Read all step byte offsets into r.index
     r.index.resize((size_t)hdr.stepCount);
     size_t readCount = fread(r.index.data(), sizeof(int64_t), (size_t)hdr.stepCount, fp);
     if (readCount != (size_t)hdr.stepCount)
@@ -378,10 +337,8 @@ Snapshot *readSnapshotAt(TdbgReader &r, int32_t step)
     return snap;
 }
 
-
 // =============================================================================================
 // PART C: THE SESSION IN MEMORY
-// There is one DebugSession variable, created in main() and passed to every command by reference.
 // =============================================================================================
 
 void initSession(DebugSession &s)
@@ -406,7 +363,7 @@ void closeSession(DebugSession &s)
 // PART D: THE COMMANDS
 // =============================================================================================
 
-void printSnapshot(int32_t step, int32_t totalSteps, const Snapshot &s); // defined in Part E
+void printSnapshot(int32_t step, int32_t totalSteps, const Snapshot &s);
 
 bool showCurrent(DebugSession &s)
 {
@@ -430,7 +387,6 @@ bool moveBy(DebugSession &s, int32_t delta)
         return false;
     }
 
-    // Clamp inside [0, stepCount - 1] so next/prv/jmp never read out of bounds
     int64_t nextStep = s.currentStep + (int64_t)delta;
     if (nextStep < 0)
     {
@@ -447,7 +403,6 @@ bool moveBy(DebugSession &s, int32_t delta)
 
 bool cmdStart(DebugSession &s, const string &sourcePath)
 {
-    // 1. Download fresh .tdbg via load balancer
     string err;
     if (!requestDebugFile(sourcePath, TDBG_FILE, err))
     {
@@ -455,7 +410,6 @@ bool cmdStart(DebugSession &s, const string &sourcePath)
         return false;
     }
 
-    // 2. Validate in a separate reader before touching the active session
     TdbgReader newReader;
     newReader.fp = NULL;
     newReader.index.clear();
@@ -465,7 +419,6 @@ bool cmdStart(DebugSession &s, const string &sourcePath)
         return false;
     }
 
-    // 3. Swap into s only after the new file is open and verified
     closeSession(s);
     s.reader = newReader;
     s.currentStep = 0;
@@ -474,25 +427,10 @@ bool cmdStart(DebugSession &s, const string &sourcePath)
     return showCurrent(s);
 }
 
-bool cmdNext(DebugSession &s)
-{
-    return moveBy(s, 1);
-}
-
-bool cmdPrv(DebugSession &s)
-{
-    return moveBy(s, -1);
-}
-
-bool cmdJmpNext(DebugSession &s, int32_t n)
-{
-    return moveBy(s, n);
-}
-
-bool cmdJmpPrv(DebugSession &s, int32_t n)
-{
-    return moveBy(s, -n);
-}
+bool cmdNext(DebugSession &s) { return moveBy(s, 1); }
+bool cmdPrv(DebugSession &s) { return moveBy(s, -1); }
+bool cmdJmpNext(DebugSession &s, int32_t n) { return moveBy(s, n); }
+bool cmdJmpPrv(DebugSession &s, int32_t n) { return moveBy(s, -n); }
 
 // =============================================================================================
 // PART E: PRINTING
@@ -500,10 +438,46 @@ bool cmdJmpPrv(DebugSession &s, int32_t n)
 
 void printSnapshot(int32_t step, int32_t totalSteps, const Snapshot &s)
 {
+    cout << "Step " << (step + 1) << " / " << totalSteps
+         << " (depth=" << s.stackDepth << ")\n";
+
+    for (int32_t i = 0; i < s.stackDepth; i++)
+    {
+        const Frame &f = s.callStack[i];
+        cout << "  [" << i << "] " << f.func_name
+             << " (ret=" << f.returnLine << ")";
+
+        if (f.argc > 0)
+        {
+            cout << " args:";
+            for (int32_t a = 0; a < f.argc; a++)
+            {
+                cout << " " << f.argv[a].name << "=" << f.argv[a].value;
+            }
+        }
+
+        if (f.localCount > 0)
+        {
+            cout << " locals:";
+            for (int32_t j = 0; j < f.localCount; j++)
+            {
+                cout << " " << f.locals[j].name << "=" << f.locals[j].value;
+            }
+        }
+        cout << "\n";
+    }
 }
+
 void printHelp()
 {
-    // Print the commands
+    cout << "Commands:\n"
+         << "  start <source.bin>   Upload source and start debugging\n"
+         << "  next                 Step forward by 1\n"
+         << "  prv                  Step backward by 1\n"
+         << "  jmp next <n>         Jump forward by n steps\n"
+         << "  jmp prv <n>          Jump backward by n steps\n"
+         << "  help                 Show this help\n"
+         << "  quit                 Exit\n";
 }
 
 // =============================================================================================
@@ -512,30 +486,164 @@ void printHelp()
 
 bool runCommand(DebugSession &s, const string &line, bool &quitRequested)
 {
-    // 1. Split the line into words.
-    // 2. If the first word is "ttdb", drop it.
-    // 3. Match the first word:
-    //      start      -> needs a path after it, then cmdStart
-    //      next       -> no more words, then cmdNext
-    //      prv        -> no more words, then cmdPrv
-    //      jmp        -> second word "next" or "prv", third word a positive number ,
-    //                    then cmdJmpNext or cmdJmpPrv
-    //      help       -> printHelp
-    //      quit, exit -> set quitRequested = true
-    // 4. For anything else, or a wrong number of words, print "unknown command" and the help text, and return false.
+    istringstream iss(line);
+    vector<string> words;
+    string word;
+
+    while (iss >> word)
+    {
+        words.push_back(word);
+    }
+
+    if (words.empty())
+    {
+        return false;
+    }
+
+    if (words[0] == "ttdb")
+    {
+        words.erase(words.begin());
+        if (words.empty())
+        {
+            return false;
+        }
+    }
+
+    const string &cmd = words[0];
+
+    if (cmd == "start")
+    {
+        if (words.size() != 2)
+        {
+            cout << "unknown command\n";
+            printHelp();
+            return false;
+        }
+        return cmdStart(s, words[1]);
+    }
+
+    if (cmd == "next")
+    {
+        if (words.size() != 1)
+        {
+            cout << "unknown command\n";
+            printHelp();
+            return false;
+        }
+        return cmdNext(s);
+    }
+
+    if (cmd == "prv")
+    {
+        if (words.size() != 1)
+        {
+            cout << "unknown command\n";
+            printHelp();
+            return false;
+        }
+        return cmdPrv(s);
+    }
+
+    if (cmd == "jmp")
+    {
+        if (words.size() != 3)
+        {
+            cout << "unknown command\n";
+            printHelp();
+            return false;
+        }
+
+        for (size_t i = 0; i < words[2].size(); i++)
+        {
+            if (words[2][i] < '0' || words[2][i] > '9')
+            {
+                cout << "unknown command\n";
+                printHelp();
+                return false;
+            }
+        }
+
+        int32_t n = atoi(words[2].c_str());
+        if (n <= 0 || n > MAX_JUMP)
+        {
+            cout << "unknown command\n";
+            printHelp();
+            return false;
+        }
+
+        if (words[1] == "next")
+        {
+            return cmdJmpNext(s, n);
+        }
+        if (words[1] == "prv")
+        {
+            return cmdJmpPrv(s, n);
+        }
+
+        cout << "unknown command\n";
+        printHelp();
+        return false;
+    }
+
+    if (cmd == "help")
+    {
+        if (words.size() != 1)
+        {
+            cout << "unknown command\n";
+            printHelp();
+            return false;
+        }
+        printHelp();
+        return true;
+    }
+
+    if (cmd == "quit" || cmd == "exit")
+    {
+        if (words.size() != 1)
+        {
+            cout << "unknown command\n";
+            printHelp();
+            return false;
+        }
+        quitRequested = true;
+        return true;
+    }
+
+    cout << "unknown command\n";
+    printHelp();
+    return false;
 }
+
 int main(int argc, char *argv[])
 {
-    // you get string LB_HOST and int LB_PORT = 0 in arguments of this main function. 
+    if (argc >= 2)
+    {
+        LB_HOST = argv[1];
+    }
+    if (argc >= 3)
+    {
+        LB_PORT = atoi(argv[2]);
+    }
 
-    // DebugSession session; initSession(session);
-    // Print a short welcome and the help text.
-    //
-    // Infinite loop:
-    //   if quitRequested, break
-    //
-    // After the loop: closeSession(session) and return 0.
-    // Never exit the loop because of an error. Only quit or the end of the input leaves it.
+    DebugSession session;
+    initSession(session);
 
+    cout << PROGRAM_NAME << " ready (host=" << LB_HOST << ", port=" << LB_PORT << ")\n";
+    printHelp();
+
+    bool quitRequested = false;
+    string line;
+
+    while (!quitRequested)
+    {
+        cout << PROMPT;
+        if (!getline(cin, line))
+        {
+            break;
+        }
+        runCommand(session, line, quitRequested);
+    }
+
+    closeSession(session);
+    return 0;
 }
-Displaying client.cpp.Next
