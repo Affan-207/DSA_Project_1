@@ -176,7 +176,7 @@ struct Frame
     string func_name;
     int32_t argc;
     Variable argv[MAX_VARS_PER_FRAME];
-    int32_t returnLine;
+    int64_t returnLine;
     Variable locals[MAX_VARS_PER_FRAME];
     int32_t localCount;
 };
@@ -196,8 +196,8 @@ void writeHeader(FILE *f, const TTDBHeader &h)
 {
     fwrite(h.magic, 1, 4, f);
     fwrite(&h.version, sizeof(int32_t), 1, f);
-
-    // placeholder for other two data members
+    fwrite(&h.stepCount, sizeof(int32_t), 1, f);
+    fwrite(&h.indexOffset, sizeof(int64_t), 1, f);
 }
 
 // resolve.bin - bookkeeping
@@ -587,7 +587,7 @@ int32_t readVal(Frame &f, const string &p)
     {
         return stoi(p);
     }
-    
+
     for (int32_t i = 0; i < f.localCount; i++)
     {
         if (f.locals[i].name == p)
@@ -733,14 +733,87 @@ void executeProgram(const char *resolveBinPath, int64_t mainOffset, Timeline &ti
 //
 //
 
+
 void writeTdbg(Timeline &timeline, const char *tdbgPath)
 {
-    // placeholder for header
-    // index array of the size of stepcount from the timeline
-    // placing each snapshot in the file while maintaining the index(starting point of each nth snapshot)
-    // after timeline add the index array i the file
-    // update the header
+    FILE *f = fopen(tdbgPath, "wb");
+    if (f == NULL)
+    {
+        return;
+    }
+
+    int32_t stepCount = timeline.getStepCount();
+
+    // 1. Placeholder for header (filled at the end once indexOffset is known)
+    TTDBHeader header;
+    header.magic[0] = 'T';
+    header.magic[1] = 'T';
+    header.magic[2] = 'D';
+    header.magic[3] = 'B';
+    header.version = 1;
+    header.stepCount = stepCount;
+    header.indexOffset = 0;
+    writeHeader(f, header);
+
+    // 2. Index array of size stepCount (stores starting offset of each snapshot)
+    int64_t *indexTable = new int64_t[stepCount > 0 ? stepCount : 1];
+
+    // 3. Write each snapshot while recording its byte offset
+    int32_t idx = 0;
+    TimelineNode *curr = timeline.begin();
+    while (curr != NULL && idx < stepCount)
+    {
+        indexTable[idx] = ftell(f);
+        Snapshot *snap = curr->data;
+
+        fwrite(&snap->stackDepth, sizeof(int32_t), 1, f);
+        for (int32_t i = 0; i < snap->stackDepth; i++)
+        {
+            Frame &frame = snap->callStack[i];
+
+            // Write function name
+            int32_t nameLen = (int32_t)frame.func_name.size();
+            fwrite(&nameLen, sizeof(int32_t), 1, f);
+            fwrite(frame.func_name.data(), 1, nameLen, f);
+
+            // Write frame metadata and locals
+            fwrite(&frame.argc, sizeof(int32_t), 1, f);
+            fwrite(&frame.returnLine, sizeof(int64_t), 1, f);
+            fwrite(&frame.localCount, sizeof(int32_t), 1, f);
+
+            for (int32_t v = 0; v < frame.localCount; v++)
+            {
+                Variable &var = frame.locals[v];
+                int32_t varLen = (int32_t)var.name.size();
+                fwrite(&varLen, sizeof(int32_t), 1, f);
+                fwrite(var.name.data(), 1, varLen, f);
+                fwrite(&var.value, sizeof(int32_t), 1, f);
+            }
+        }
+
+        curr = curr->next;
+        idx++;
+    }
+
+    // 4. Write the dense index trailer right after the snapshot stream
+    int64_t indexOffset = ftell(f);
+    if (stepCount > 0)
+    {
+        fwrite(indexTable, sizeof(int64_t), stepCount, f);
+    }
+
+    // 5. Seek back to offset 0 and update the header
+    header.stepCount = idx;
+    header.indexOffset = indexOffset;
+    fseek(f, 0, SEEK_SET);
+    writeHeader(f, header);
+
+    delete[] indexTable;
+    fclose(f);
 }
+
+
+
 // main section
 int32_t main()
 {
