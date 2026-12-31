@@ -43,33 +43,69 @@ class Stack
     int32_t count;
 
 public:
-    // Implement these functions:
     Stack()
-    { // initialize the stack
+    {
+        // Start with an empty stack
+        top = NULL;
+        count = 0;
     }
+
     void push(const T &val)
     {
+        // Do not exceed MAX_STACK_DEPTH
+        if (count >= MAX_STACK_DEPTH)
+        {
+            return;
+        }
 
-        // pushes the value on the stack if max limit is not reached yet.
+        Node *node = new Node;
+        node->data = val;
+        node->next = top;
+        top = node;
+        count++;
     }
+
     T pop()
     {
-        // pop the top value on the stack
+        // Remove and return the top element
+        Node *temp = top;
+        T val = temp->data;
+        top = top->next;
+        delete temp;
+        count--;
+        return val;
     }
+
     T &peek()
     {
-        // returns the top value on the stack
+        // Return reference to the top element
+        return top->data;
     }
+
     bool isEmpty()
     {
+        return top == NULL;
     }
+
     int32_t depth()
     {
+        return count;
     }
+
     int32_t snapshot_into(T out[], int32_t maxLen)
     {
-        // copies every frame, top to bottom in the array given as a parameter
-        // this is what buildSnapshot() call, returns count written
+        // Copy top-to-bottom into out[] up to maxLen
+        Node *curr = top;
+        int32_t written = 0;
+
+        while (curr != NULL && written < maxLen)
+        {
+            out[written] = curr->data;
+            curr = curr->next;
+            written++;
+        }
+
+        return written;
     }
 };
 
@@ -82,25 +118,50 @@ struct TimelineNode
     TimelineNode *next;
     TimelineNode *prev;
 };
+
 class Timeline
 {
     TimelineNode *head, *tail;
     int32_t stepCount;
 
 public:
-    // Implement these functions
     Timeline()
     {
+        head = NULL;
+        tail = NULL;
+        stepCount = 0;
     }
+
     void record(Snapshot *s)
     {
-        // add record in the timeline
+        TimelineNode *node = new TimelineNode;
+        node->data = s;
+        node->next = NULL;
+        node->prev = NULL;
+
+        if (head == NULL)
+        {
+            head = node;
+            tail = node;
+        }
+        else
+        {
+            tail->next = node;
+            node->prev = tail;
+            tail = node;
+        }
+
+        stepCount++;
     }
+
     TimelineNode *begin()
     {
+        return head;
     }
+
     int32_t getStepCount()
     {
+        return stepCount;
     }
 };
 
@@ -452,6 +513,7 @@ int64_t resolveProgram(const char *sourcePath, const char *resolveBinPath)
 //
 //
 
+// PASS 0x2: EXECUTION (tokenization happens here)
 enum TokenType
 {
     KEYWORD,
@@ -463,28 +525,214 @@ struct Token
     TokenType type;
     string text;
 };
+
 int32_t tokenizeLine(const string &line, Token tokens[], int32_t maxTokens)
 {
-    // first word is always a instruction keyword
-    // instruction set = [func, func_end, call, set, add, sub, mul and div]
-    // next word is identifier like name of a function, variable name
-    // after identifier all are the params/arg, space separated
+    int32_t count = 0;
+    size_t i = 0;
+    size_t n = line.size();
+
+    while (i < n && count < maxTokens)
+    {
+        // Skip spaces and tabs
+        while (i < n && (line[i] == ' ' || line[i] == '\t'))
+        {
+            i++;
+        }
+        if (i >= n)
+        {
+            break;
+        }
+
+        // Read one word
+        size_t start = i;
+        while (i < n && line[i] != ' ' && line[i] != '\t')
+        {
+            i++;
+        }
+        string word = line.substr(start, i - start);
+
+        // Assign token type by position: 0 -> KEYWORD, 1 -> IDENTIFIER, 2+ -> PARAM
+        if (count == 0)
+        {
+            tokens[count].type = KEYWORD;
+        }
+        else if (count == 1)
+        {
+            tokens[count].type = IDENTIFIER;
+        }
+        else
+        {
+            tokens[count].type = PARAM;
+        }
+
+        tokens[count].text = word;
+        count++;
+    }
+
+    return count;
 }
+
 Snapshot *buildSnapshot(Stack<Frame> &callStack)
 {
-    // build the snapshot based on the callStack given
+    Snapshot *snap = new Snapshot();
+    snap->stackDepth = callStack.snapshot_into(snap->callStack, MAX_STACK_DEPTH);
+    return snap;
 }
+
+// Convert a parameter into an integer: literal number or variable in current frame
+int32_t readVal(Frame &f, const string &p)
+{
+    if (!p.empty() && ((p[0] >= '0' && p[0] <= '9') || p[0] == '-'))
+    {
+        return stoi(p);
+    }
+    
+    for (int32_t i = 0; i < f.localCount; i++)
+    {
+        if (f.locals[i].name == p)
+        {
+            return f.locals[i].value;
+        }
+    }
+    return 0;
+}
+
 void executeProgram(const char *resolveBinPath, int64_t mainOffset, Timeline &timeline)
 {
-    // initialize the call stack
-    // make the main frame
-    // push main frame on the call stack
+    // 1. Initialize call stack and push main frame
+    Stack<Frame> callStack;
+    Frame mainFrame;
+    mainFrame.func_name = "main";
+    mainFrame.argc = 0;
+    mainFrame.returnLine = -1;
+    mainFrame.localCount = 0;
+    callStack.push(mainFrame);
 
-    // implementation:
-    // execute line by line, and according to the keyword perform action
+    FILE *f = fopen(resolveBinPath, "rb");
+    if (f == NULL)
+    {
+        return;
+    }
+
+    // Start at main's record in resolve.bin
+    fseek(f, mainOffset, SEEK_SET);
+
+    string line;
+    Token tokens[MAX_TOKENS];
+
+    // 2. Read and execute one line at a time
+    while (true)
+    {
+        int64_t targetOffset = readResolveRecord(f, line);
+        if (targetOffset < 0)
+        {
+            break;
+        }
+
+        int32_t n = tokenizeLine(line, tokens, MAX_TOKENS);
+        if (n == 0)
+        {
+            continue;
+        }
+
+        string kw = tokens[0].text;
+        Frame &top = callStack.peek();
+
+        if (kw == "set" || kw == "add" || kw == "sub" || kw == "mul" || kw == "div")
+        {
+            // Find variable in top frame, or create it with default 0
+            int32_t idx = -1;
+            for (int32_t i = 0; i < top.localCount; i++)
+            {
+                if (top.locals[i].name == tokens[1].text)
+                {
+                    idx = i;
+                }
+            }
+            if (idx == -1)
+            {
+                idx = top.localCount;
+                top.locals[idx].name = tokens[1].text;
+                top.locals[idx].value = 0;
+                top.localCount++;
+            }
+
+            // Apply operation using literal or variable value
+            int32_t rhs = readVal(top, tokens[2].text);
+            if (kw == "set") top.locals[idx].value = rhs;
+            if (kw == "add") top.locals[idx].value += rhs;
+            if (kw == "sub") top.locals[idx].value -= rhs;
+            if (kw == "mul") top.locals[idx].value *= rhs;
+            if (kw == "div" && rhs != 0) top.locals[idx].value /= rhs;
+
+            // Record snapshot after each executed line
+            timeline.record(buildSnapshot(callStack));
+        }
+        else if (kw == "call")
+        {
+            // Build callee frame and save return position
+            Frame callee;
+            callee.func_name = tokens[1].text;
+            callee.argc = n - 2;
+            callee.returnLine = ftell(f);
+            callee.localCount = 0;
+
+            // Pass arguments into callee locals (and keep param names in argv)
+            for (int32_t p = 2; p < n; p++)
+            {
+                int32_t val = readVal(top, tokens[p].text);
+                callee.argv[callee.localCount].name = tokens[p].text;
+                callee.argv[callee.localCount].value = val;
+                callee.locals[callee.localCount].name = tokens[p].text;
+                callee.locals[callee.localCount].value = val;
+                callee.localCount++;
+            }
+
+            // Push frame and jump to the patched function offset from Pass 0x1
+            callStack.push(callee);
+            fseek(f, targetOffset, SEEK_SET);
+            timeline.record(buildSnapshot(callStack));
+        }
+        else if (kw == "func_end")
+        {
+            int64_t retPos = top.returnLine;
+            Frame finished = callStack.pop();
+
+            // Reflect updated first arg back into caller's matching variable
+            if (!callStack.isEmpty() && finished.argc > 0)
+            {
+                Frame &caller = callStack.peek();
+                for (int32_t i = 0; i < caller.localCount; i++)
+                {
+                    if (caller.locals[i].name == finished.argv[0].name)
+                    {
+                        caller.locals[i].value = finished.locals[0].value;
+                    }
+                }
+            }
+
+            // Record snapshot after returning, then stop if main finished
+            timeline.record(buildSnapshot(callStack));
+            if (callStack.isEmpty() || retPos < 0)
+            {
+                break;
+            }
+            fseek(f, retPos, SEEK_SET);
+        }
+    }
+
+    fclose(f);
 }
 
+//
+//
+//
 // PASS 0x3: SERIALIZE TIMELINE
+//
+//
+//
+
 void writeTdbg(Timeline &timeline, const char *tdbgPath)
 {
     // placeholder for header
