@@ -300,14 +300,84 @@ bool receiveResponse(int sock, const char *outTdbgPath, string &outError)
 
 bool openTdbg(const char *path, TdbgReader &r)
 {
+    r.fp = NULL;
+    r.index.clear();
+
+    FILE *fp = fopen(path, "rb");
+    if (fp == NULL)
+    {
+        return false;
+    }
+
+    // 1. Read and validate TTDBHeader
+    TTDBHeader hdr;
+    if (fread(&hdr, sizeof(TTDBHeader), 1, fp) != 1)
+    {
+        fclose(fp);
+        return false;
+    }
+
+    if (memcmp(hdr.magic, "TTDB", 4) != 0 || hdr.stepCount <= 0 || hdr.indexOffset < 0)
+    {
+        fclose(fp);
+        return false;
+    }
+
+    // 2. Jump to the index table at the end of the file
+    if (fseek(fp, (long)hdr.indexOffset, SEEK_SET) != 0)
+    {
+        fclose(fp);
+        return false;
+    }
+
+    // 3. Read all step byte offsets into r.index
+    r.index.resize((size_t)hdr.stepCount);
+    size_t readCount = fread(r.index.data(), sizeof(int64_t), (size_t)hdr.stepCount, fp);
+    if (readCount != (size_t)hdr.stepCount)
+    {
+        r.index.clear();
+        fclose(fp);
+        return false;
+    }
+
+    r.fp = fp;
+    r.header = hdr;
+    return true;
 }
+
 void closeTdbg(TdbgReader &r)
 {
-    // Free r.index and close the file.
+    r.index.clear();
+    if (r.fp != NULL)
+    {
+        fclose(r.fp);
+        r.fp = NULL;
+    }
 }
+
 Snapshot *readSnapshotAt(TdbgReader &r, int32_t step)
 {
+    if (r.fp == NULL || step < 0 || step >= r.header.stepCount)
+    {
+        return NULL;
+    }
+
+    int64_t offset = r.index[(size_t)step];
+    if (offset < 0 || fseek(r.fp, (long)offset, SEEK_SET) != 0)
+    {
+        return NULL;
+    }
+
+    Snapshot *snap = new Snapshot;
+    if (fread(snap, sizeof(Snapshot), 1, r.fp) != 1)
+    {
+        delete snap;
+        return NULL;
+    }
+
+    return snap;
 }
+
 
 // =============================================================================================
 // PART C: THE SESSION IN MEMORY
