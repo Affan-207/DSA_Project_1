@@ -245,19 +245,36 @@ int connectToServer(const char *host, int port)
 
 bool startServer(int port)
 {
-    // Build the command text: SERVER_PATH + " " + port as text + "&"
-    //   Example: "./server 5001 &"
-    // Call system() with it.
-    // Return true if system() returned 0, otherwise false.
-}
-int connectToServerWithWakeup()
-{
-    // 1. Try connectToServer(). If it works, return that socket. The server is alive.
-    // 2. Otherwise call startServer(). If it fails, return -1.
-    // 3. Try connectToServer() up to STARTUP_MAX_ATTEMPTS times 
-    // 4. Return the first working socket, or -1 if the server never came up.
+    string cmd = string(SERVER_PATH) + " " + to_string(port) + " &";
+    int rc = system(cmd.c_str());
+    return rc == 0;
 }
 
+int connectToServerWithWakeup()
+{
+    int sock = connectToServer(serverHost.c_str(), serverPort);
+    if (sock >= 0)
+    {
+        return sock;
+    }
+
+    if (!startServer(serverPort))
+    {
+        return -1;
+    }
+
+    for (int i = 0; i < STARTUP_MAX_ATTEMPTS; i++)
+    {
+        usleep(STARTUP_POLL_INTERVAL_MS * 1000);
+        sock = connectToServer(serverHost.c_str(), serverPort);
+        if (sock >= 0)
+        {
+            return sock;
+        }
+    }
+
+    return -1;
+}
 
 // =============================================================================================
 // PART 2: PASSING THE STRING AND THE REPLY (one client, called by the main thread only)
