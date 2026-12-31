@@ -386,12 +386,20 @@ Snapshot *readSnapshotAt(TdbgReader &r, int32_t step)
 
 void initSession(DebugSession &s)
 {
-   
+    s.active = false;
+    s.reader.fp = NULL;
+    s.reader.index.clear();
+    s.currentStep = 0;
 }
+
 void closeSession(DebugSession &s)
 {
-    // If active, call closeTdbg(s.reader). Then set active = false.
-    // Called when the user types quit and when the input ends.
+    if (s.active)
+    {
+        closeTdbg(s.reader);
+        s.active = false;
+    }
+    s.currentStep = 0;
 }
 
 // =============================================================================================
