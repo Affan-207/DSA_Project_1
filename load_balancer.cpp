@@ -336,33 +336,95 @@ void relayOneClient(ClientInfo &c)
 
 void acceptLoop(int listenSock)
 {
-    // Repeat: accept() a new client. 
-    //  If pendingClients.size() is already MAX_PENDING_CLIENTS: unlock, sendError "server busy, try again later",
-    // else
-    // Lock queueMutex.
-    //   close the client, and go on.
-    //   Otherwise enqueue the client socket.
-    // Never wait for the server here, so new clients are always accepted quickly.
-    // If accept() fails, print the error and keep going (do not end the thread).
-}
-void dispatcherLoop()
-{
-    // This runs in the main thread and never ends.
-    // Repeat:
-    //   Lock queueMutex, take ONE client out of the queue if there is one, unlock.
-    //   If we got a client: call relayOneClient(). The next client is taken out of the queue only after this one is finished.
+    while (flag)
+    {
+        sockaddr_in clientAddr;
+        socklen_t addrLen = sizeof(clientAddr);
+        int clientSock = accept(listenSock, (sockaddr *)&clientAddr, &addrLen);
+        if (clientSock < 0)
+        {
+            if (flag)
+            {
+                perror("accept");
+            }
+            continue;
+        }
+
+        ClientInfo info;
+        info.sock = clientSock;
+        info.address = inet_ntoa(clientAddr.sin_addr);
+        info.port = ntohs(clientAddr.sin_port);
+        info.arrivedAt = time(NULL);
+
+        queueMutex.lock();
+        if (pendingClients.size() >= MAX_PENDING_CLIENTS)
+        {
+            queueMutex.unlock();
+            sendError(clientSock, "server busy, try again later");
+            close(clientSock);
+            continue;
+        }
+        pendingClients.enqueue(info);
+        queueMutex.unlock();
+    }
 }
 
-void handler(int sg) {
+void dispatcherLoop()
+{
+    while (flag)
+    {
+        bool gotClient = false;
+        ClientInfo current;
+
+        queueMutex.lock();
+        if (!pendingClients.isEmpty())
+        {
+            current = pendingClients.dequeue();
+            gotClient = true;
+        }
+        queueMutex.unlock();
+
+        if (gotClient)
+        {
+            relayOneClient(current);
+        }
+        else
+        {
+            usleep(50000); // 50 ms idle wait so CPU isn't pegged
+        }
+    }
+}
+
+void handler(int sg)
+{
     (void)sg;
     flag = 0;
 }
+
 int main(int argc, char *argv[])
 {
+    if (argc >= 2)
+    {
+        serverHost = argv[1];
+    }
+    if (argc >= 3)
+    {
+        serverPort = atoi(argv[2]);
+    }
+    if (argc >= 4)
+    {
+        lbPort = atoi(argv[3]);
+    }
 
-    signal(SIGINT, handler); // whenever ctrl+c will be pressed to exit the program the flag wll be set so insead of using infinite loop you can loop on flag to safely close things and exit
-    // 2. listenSock = createListenSocket(LB_PORT).
-    // 3. Start a thread that runs acceptLoop(listenSock) and detach it.
-    // 4. Call dispatcherLoop().
+    signal(SIGINT, handler);
+
+    int listenSock = createListenSocket(lbPort);
+
+    thread acceptor(acceptLoop, listenSock);
+    acceptor.detach();
+
+    dispatcherLoop();
+
+    close(listenSock);
     return 0;
 }
