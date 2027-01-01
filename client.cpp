@@ -170,8 +170,7 @@ bool receiveResponse(int sock, const char *outTdbgPath, string &outError)
     TrailerChecker checker;
     checker.reset();
     char statusByte = (char)status;
-    string ignored;
-    checker.feed(&statusByte, 1, ignored);
+    checker.sum = addChecksum(checker.sum, &statusByte, 1);
 
     char buf[IO_BUFFER_SIZE];
     while (true)
@@ -278,7 +277,8 @@ bool openTdbg(const char *path, TdbgReader &r)
         return false;
     }
 
-    if (memcmp(hdr.magic, "TTDB", 4) != 0 || hdr.stepCount <= 0 || hdr.indexOffset < 0)
+    if (memcmp(hdr.magic, "TTDB", 4) != 0 || hdr.version != 2 ||
+        hdr.stepCount <= 0 || hdr.indexOffset < (int64_t)sizeof(TTDBHeader))
     {
         fclose(fp);
         return false;
@@ -314,6 +314,30 @@ void closeTdbg(TdbgReader &r)
     }
 }
 
+bool readBounded(FILE *fp, void *value, size_t size, int64_t endOffset)
+{
+    long position = ftell(fp);
+    if (position < 0 || (int64_t)position > endOffset ||
+        size > (uint64_t)(endOffset - (int64_t)position))
+    {
+        return false;
+    }
+    return fread(value, 1, size, fp) == size;
+}
+
+bool readString(FILE *fp, string &value, int64_t endOffset)
+{
+    int32_t length = 0;
+    if (!readBounded(fp, &length, sizeof(length), endOffset) ||
+        length < 0 || length > 1024 * 1024)
+    {
+        return false;
+    }
+
+    value.resize((size_t)length);
+    return length == 0 || readBounded(fp, &value[0], (size_t)length, endOffset);
+}
+
 Snapshot *readSnapshotAt(TdbgReader &r, int32_t step)
 {
     if (r.fp == NULL || step < 0 || step >= r.header.stepCount)
@@ -322,16 +346,64 @@ Snapshot *readSnapshotAt(TdbgReader &r, int32_t step)
     }
 
     int64_t offset = r.index[(size_t)step];
-    if (offset < 0 || fseek(r.fp, (long)offset, SEEK_SET) != 0)
+    if (offset < (int64_t)sizeof(TTDBHeader) || offset >= r.header.indexOffset ||
+        fseek(r.fp, (long)offset, SEEK_SET) != 0)
     {
         return NULL;
     }
 
-    Snapshot *snap = new Snapshot;
-    if (fread(snap, sizeof(Snapshot), 1, r.fp) != 1)
+    Snapshot *snap = new Snapshot{};
+    int32_t stackDepth = 0;
+    if (!readBounded(r.fp, &stackDepth, sizeof(stackDepth), r.header.indexOffset) ||
+        stackDepth < 0 || stackDepth > MAX_STACK_DEPTH)
     {
         delete snap;
         return NULL;
+    }
+    snap->stackDepth = stackDepth;
+
+    for (int32_t i = 0; i < stackDepth; i++)
+    {
+        Frame &frame = snap->callStack[i];
+        int32_t argc = 0;
+        if (!readString(r.fp, frame.func_name, r.header.indexOffset) ||
+            !readBounded(r.fp, &argc, sizeof(argc), r.header.indexOffset) ||
+            argc < 0 || argc > MAX_VARS_PER_FRAME)
+        {
+            delete snap;
+            return NULL;
+        }
+        frame.argc = argc;
+
+        for (int32_t a = 0; a < argc; a++)
+        {
+            if (!readString(r.fp, frame.argv[a].name, r.header.indexOffset) ||
+                !readBounded(r.fp, &frame.argv[a].value, sizeof(int32_t), r.header.indexOffset))
+            {
+                delete snap;
+                return NULL;
+            }
+        }
+
+        int32_t localCount = 0;
+        if (!readBounded(r.fp, &frame.returnLine, sizeof(frame.returnLine), r.header.indexOffset) ||
+            !readBounded(r.fp, &localCount, sizeof(localCount), r.header.indexOffset) ||
+            localCount < 0 || localCount > MAX_VARS_PER_FRAME)
+        {
+            delete snap;
+            return NULL;
+        }
+        frame.localCount = localCount;
+
+        for (int32_t v = 0; v < localCount; v++)
+        {
+            if (!readString(r.fp, frame.locals[v].name, r.header.indexOffset) ||
+                !readBounded(r.fp, &frame.locals[v].value, sizeof(int32_t), r.header.indexOffset))
+            {
+                delete snap;
+                return NULL;
+            }
+        }
     }
 
     return snap;

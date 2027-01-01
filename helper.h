@@ -51,6 +51,7 @@ struct Snapshot
     int32_t stackDepth;
 };
 
+#pragma pack(push, 1)
 struct TTDBHeader
 {
     char magic[4]; // "TTDB"
@@ -58,6 +59,7 @@ struct TTDBHeader
     int32_t stepCount;
     int64_t indexOffset;
 };
+#pragma pack(pop)
 
 // Simple running checksum over streamed chunks
 inline uint32_t addChecksum(uint32_t sum, const char *buf, size_t n)

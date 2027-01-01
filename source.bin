@@ -1,10 +1,7 @@
-func foo b
-set a 10
-add b a
-func_end
-
 func main
-set k 10
-call foo k
-add k 5
+set n 48
+add n 12
+sub n 6
+mul n 2
+div n 3
 func_end

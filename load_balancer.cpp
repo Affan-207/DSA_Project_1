@@ -217,9 +217,19 @@ int connectToServer(const char *host, int port)
 
 bool startServer(int port)
 {
-    string cmd = string(SERVER_PATH) + " " + to_string(port) + " &";
-    int rc = system(cmd.c_str());
-    return rc == 0;
+    pid_t pid = fork();
+    if (pid < 0)
+    {
+        perror("fork");
+        return false;
+    }
+    if (pid == 0)
+    {
+        execl(SERVER_PATH, "server", to_string(port).c_str(), (char *)NULL);
+        perror("server");
+        _exit(1);
+    }
+    return true;
 }
 
 int connectToServerWithWakeup()
@@ -310,7 +320,7 @@ void acceptLoop(int listenSock)
     {
         sockaddr_in clientAddr;
         socklen_t addrLen = sizeof(clientAddr);
-        int clientSock = accept(listenSock, (sockaddr *)&clientAddr, &addrLen);
+        int clientSock = accept4(listenSock, (sockaddr *)&clientAddr, &addrLen, SOCK_CLOEXEC);
         if (clientSock < 0)
         {
             if (flag)

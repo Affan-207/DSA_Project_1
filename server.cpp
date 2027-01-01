@@ -14,8 +14,11 @@
 #include <fstream>
 #include <unistd.h>
 #include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 using namespace std;
 
 // ---- Constants ----
@@ -185,6 +188,7 @@ struct Snapshot
     Frame callStack[MAX_STACK_DEPTH];
     int32_t stackDepth;
 };
+#pragma pack(push, 1)
 struct TTDBHeader
 {
     char magic[4]; // "TTDB"
@@ -192,6 +196,7 @@ struct TTDBHeader
     int32_t stepCount;
     int64_t indexOffset;
 };
+#pragma pack(pop)
 void writeHeader(FILE *f, const TTDBHeader &h)
 {
     fwrite(h.magic, 1, 4, f);
@@ -750,7 +755,7 @@ void writeTdbg(Timeline &timeline, const char *tdbgPath)
     header.magic[1] = 'T';
     header.magic[2] = 'D';
     header.magic[3] = 'B';
-    header.version = 1;
+    header.version = 2;
     header.stepCount = stepCount;
     header.indexOffset = 0;
     writeHeader(f, header);
@@ -778,6 +783,13 @@ void writeTdbg(Timeline &timeline, const char *tdbgPath)
 
             // Write frame metadata and locals
             fwrite(&frame.argc, sizeof(int32_t), 1, f);
+            for (int32_t a = 0; a < frame.argc; a++)
+            {
+                int32_t argLen = (int32_t)frame.argv[a].name.size();
+                fwrite(&argLen, sizeof(int32_t), 1, f);
+                fwrite(frame.argv[a].name.data(), 1, argLen, f);
+                fwrite(&frame.argv[a].value, sizeof(int32_t), 1, f);
+            }
             fwrite(&frame.returnLine, sizeof(int64_t), 1, f);
             fwrite(&frame.localCount, sizeof(int32_t), 1, f);
 
@@ -815,21 +827,211 @@ void writeTdbg(Timeline &timeline, const char *tdbgPath)
 
 
 // main section
-int32_t main()
+uint32_t addChecksum(uint32_t sum, const char *buf, size_t n)
 {
-
-    if (!validateProgram("source.bin"))
+    for (size_t i = 0; i < n; i++)
     {
-        // send an error response instead of a .tdbg file
+        sum += (uint8_t)buf[i];
+    }
+    return sum;
+}
+
+bool sendAll(int sock, const char *buf, size_t n)
+{
+    size_t sent = 0;
+    while (sent < n)
+    {
+        ssize_t rc = send(sock, buf + sent, n - sent, MSG_NOSIGNAL);
+        if (rc <= 0)
+        {
+            return false;
+        }
+        sent += (size_t)rc;
+    }
+    return true;
+}
+
+bool recvSource(int sock)
+{
+    char buf[IO_BUFFER_SIZE];
+    string upload;
+
+    while (true)
+    {
+        ssize_t n = recv(sock, buf, sizeof(buf), 0);
+        if (n <= 0)
+        {
+            break;
+        }
+
+        upload.append(buf, (size_t)n);
+        if (upload.size() > MAX_SOURCE_BYTES + 4)
+        {
+            remove("source.bin");
+            return false;
+        }
+    }
+
+    if (upload.size() < 4)
+    {
+        remove("source.bin");
+        return false;
+    }
+
+    size_t bodySize = upload.size() - 4;
+    uint32_t sum = addChecksum(0, upload.data(), bodySize);
+    const uint8_t *trailer = (const uint8_t *)upload.data() + bodySize;
+    uint32_t expected =
+        (uint32_t)trailer[0] |
+        ((uint32_t)trailer[1] << 8) |
+        ((uint32_t)trailer[2] << 16) |
+        ((uint32_t)trailer[3] << 24);
+    if (sum != expected)
+    {
+        remove("source.bin");
+        return false;
+    }
+
+    FILE *fp = fopen("source.bin", "wb");
+    if (fp == NULL)
+    {
+        return false;
+    }
+    fwrite(upload.data(), 1, bodySize, fp);
+    fclose(fp);
+    return true;
+}
+
+void sendError(int sock, const string &message)
+{
+    uint8_t status = 1;
+    uint32_t sum = addChecksum(0, (const char *)&status, 1);
+    sum = addChecksum(sum, message.data(), message.size());
+
+    uint8_t trailer[4] = {
+        (uint8_t)(sum & 0xFF),
+        (uint8_t)((sum >> 8) & 0xFF),
+        (uint8_t)((sum >> 16) & 0xFF),
+        (uint8_t)((sum >> 24) & 0xFF)};
+
+    sendAll(sock, (const char *)&status, 1);
+    sendAll(sock, message.data(), message.size());
+    sendAll(sock, (const char *)trailer, 4);
+}
+
+bool sendFile(int sock, const char *path)
+{
+    FILE *fp = fopen(path, "rb");
+    if (fp == NULL)
+    {
+        return false;
+    }
+
+    uint8_t status = 0;
+    uint32_t sum = addChecksum(0, (const char *)&status, 1);
+    if (!sendAll(sock, (const char *)&status, 1))
+    {
+        fclose(fp);
+        return false;
+    }
+
+    char buf[IO_BUFFER_SIZE];
+    while (true)
+    {
+        size_t n = fread(buf, 1, sizeof(buf), fp);
+        if (n == 0)
+        {
+            break;
+        }
+        sum = addChecksum(sum, buf, n);
+        if (!sendAll(sock, buf, n))
+        {
+            fclose(fp);
+            return false;
+        }
+    }
+    fclose(fp);
+
+    uint8_t trailer[4] = {
+        (uint8_t)(sum & 0xFF),
+        (uint8_t)((sum >> 8) & 0xFF),
+        (uint8_t)((sum >> 16) & 0xFF),
+        (uint8_t)((sum >> 24) & 0xFF)};
+    return sendAll(sock, (const char *)trailer, 4);
+}
+
+int32_t main(int argc, char *argv[])
+{
+    int port = 5001;
+    if (argc >= 2)
+    {
+        port = atoi(argv[1]);
+    }
+
+    int listenSock = socket(AF_INET, SOCK_STREAM, 0);
+    if (listenSock < 0)
+    {
+        perror("socket");
         return 1;
     }
 
-    int64_t mainOffset = resolveProgram("source.bin", "resolve.bin");
+    int opt = 1;
+    setsockopt(listenSock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
-    Timeline timeline;
-    executeProgram("resolve.bin", mainOffset, timeline);
+    sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_port = htons((uint16_t)port);
 
-    writeTdbg(timeline, "session.tdbg");
+    if (bind(listenSock, (sockaddr *)&addr, sizeof(addr)) < 0)
+    {
+        perror("bind");
+        close(listenSock);
+        return 1;
+    }
+    if (listen(listenSock, 16) < 0)
+    {
+        perror("listen");
+        close(listenSock);
+        return 1;
+    }
 
+    while (true)
+    {
+        int clientSock = accept(listenSock, NULL, NULL);
+        if (clientSock < 0)
+        {
+            perror("accept");
+            continue;
+        }
+
+        if (!recvSource(clientSock))
+        {
+            sendError(clientSock, "bad source upload");
+            shutdown(clientSock, SHUT_WR);
+            close(clientSock);
+            continue;
+        }
+
+        if (!validateProgram("source.bin"))
+        {
+            sendError(clientSock, "invalid source program");
+            shutdown(clientSock, SHUT_WR);
+            close(clientSock);
+            continue;
+        }
+
+        int64_t mainOffset = resolveProgram("source.bin", "resolve.bin");
+        Timeline timeline;
+        executeProgram("resolve.bin", mainOffset, timeline);
+        writeTdbg(timeline, "session.tdbg");
+
+        sendFile(clientSock, "session.tdbg");
+        shutdown(clientSock, SHUT_WR);
+        close(clientSock);
+    }
+
+    close(listenSock);
     return 0;
 }
